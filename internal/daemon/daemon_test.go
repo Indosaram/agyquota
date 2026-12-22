@@ -1,0 +1,373 @@
+package daemon
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"agyquota/internal/domain"
+	"agyquota/internal/export"
+	"agyquota/internal/probe"
+	"agyquota/internal/store"
+)
+
+type fixture struct {
+	t        *testing.T
+	dir      string
+	stateDir string
+	fakeDir  string
+	agyPath  string
+	store    *store.Store
+	d        *Daemon
+	now      time.Time
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	fakeDir := filepath.Join(dir, "fake")
+	if err := os.MkdirAll(fakeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"id=$(basename \"$HOME\")\n" +
+		"if [ \"$1\" = \"usage\" ]; then\n" +
+		"  if [ -f \"" + fakeDir + "/$id.rewrite\" ]; then\n" +
+		"    cp \"" + fakeDir + "/$id.rewrite\" \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\"\n" +
+		"    rm -f \"" + fakeDir + "/$id.rewrite\"\n" +
+		"  fi\n" +
+		"  if [ -f \"" + fakeDir + "/$id.fail\" ]; then\n" +
+		"    cat \"" + fakeDir + "/$id.fail\" >&2\n" +
+		"    exit 1\n" +
+		"  fi\n" +
+		"  cat \"" + fakeDir + "/$id.usage\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$1\" = \"login\" ] && [ \"$2\" = \"--status\" ]; then\n" +
+		"  echo \"Signed in as $id@example.com (Google OAuth).\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 2\n"
+	agyPath := filepath.Join(dir, "fakeagy")
+	if err := os.WriteFile(agyPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(dir, "state")
+	st := store.New(stateDir)
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	d := &Daemon{
+		Store:      st,
+		Runner:     &probe.Runner{AgyPath: agyPath, Timeout: 5 * time.Second},
+		ExportPath: st.ExportPath(),
+		Now:        func() time.Time { return now },
+	}
+	return &fixture{t: t, dir: dir, stateDir: stateDir, fakeDir: fakeDir, agyPath: agyPath, store: st, d: d, now: now}
+}
+
+func tokenFor(name string) json.RawMessage {
+	return json.RawMessage("{\"token\":{\"access_token\":\"access-" + name + "\",\"token_type\":\"Bearer\",\"refresh_token\":\"refresh-" + name + "\",\"expiry\":\"2030-01-01T00:00:00Z\",\"expires_in\":3600},\"auth_method\":\"consumer\",\"id_token_email\":\"" + name + "@example.com\"}")
+}
+
+func usageFor(weekly, five int, reset string) string {
+	tsv := "Gemini Models\tWeekly Limit Remaining\t" + itoa(weekly) + "%\t" + reset + "\n" +
+		"Gemini Models\tFive Hour Limit Remaining\t" + itoa(five) + "%\t" + reset + "\n" +
+		"Claude and GPT models\tWeekly Limit Remaining\t" + itoa(weekly) + "%\t" + reset + "\n" +
+		"Claude and GPT models\tFive Hour Limit Remaining\t" + itoa(five) + "%\t" + reset + "\n"
+	b, _ := json.Marshal(map[string]any{"status": "SUCCESS", "response": tsv})
+	return string(b)
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	if neg {
+		b = append([]byte{'-'}, b...)
+	}
+	return string(b)
+}
+
+func sameToken(a, b []byte) bool {
+	var x, y any
+	if err := json.Unmarshal(a, &x); err != nil {
+		return false
+	}
+	if err := json.Unmarshal(b, &y); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+func (f *fixture) setUsage(id string, weekly, five int, reset string) {
+	f.t.Helper()
+	if err := os.WriteFile(filepath.Join(f.fakeDir, id+".usage"), []byte(usageFor(weekly, five, reset)), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fixture) addAccount(id string) {
+	f.t.Helper()
+	a := &domain.Account{
+		ID:      id,
+		Email:   id + "@example.com",
+		Token:   tokenFor(id),
+		AddedAt: f.now.Add(-time.Hour).Format(time.RFC3339),
+		Health:  domain.HealthOK,
+	}
+	if err := f.store.SaveAccount(a); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fixture) saveState(st *domain.State) {
+	f.t.Helper()
+	if st.Policy == (domain.Policy{}) {
+		st.Policy = domain.Policy{
+			PollSeconds:            60,
+			RotateBelow:            10,
+			StickyAbove:            15,
+			Margin:                 20,
+			TargetGroup:            domain.GroupClaude,
+			ProbeTimeoutSeconds:    5,
+			MaxConsecutiveFailures: 3,
+		}
+	}
+	if st.Policy.TargetGroup == "" {
+		st.Policy.TargetGroup = domain.GroupClaude
+	}
+	if err := f.store.SaveState(st); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fixture) exported() []byte {
+	f.t.Helper()
+	b, err := export.Read(f.d.ExportPath)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return b
+}
+
+func TestTickSelectsBestRotatesAndKeepsSticky(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.addAccount("b")
+	f.setUsage("a", 30, 30, "2026-12-28T00:00:00Z")
+	f.setUsage("b", 80, 80, "2026-12-28T00:00:00Z")
+	f.saveState(&domain.State{})
+
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Decision.TargetID != "b" || !res.Exported || res.Rotation == nil || res.Rotation.To != "b" {
+		t.Fatalf("first tick = %+v, want rotation to b", res)
+	}
+	if got := f.exported(); !sameToken(got, tokenFor("b")) {
+		t.Fatalf("export content not b token: %s", got)
+	}
+	st, _ := f.store.LoadState()
+	if st.Current != "b" || st.LastRotation == nil || st.LastRotation.To != "b" {
+		t.Fatalf("state after first tick = %+v", st)
+	}
+	before := string(f.exported())
+
+	res, err = f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Decision.TargetID != "b" || res.Rotation != nil || res.Exported {
+		t.Fatalf("sticky tick = %+v, want keep without export", res)
+	}
+	if string(f.exported()) != before {
+		t.Fatal("export changed during sticky keep")
+	}
+
+	f.setUsage("b", 5, 5, "2026-12-28T00:00:00Z")
+	f.setUsage("a", 50, 50, "2026-12-28T00:00:00Z")
+	res, err = f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Decision.TargetID != "a" || res.Rotation == nil || res.Rotation.From != "b" || res.Rotation.To != "a" {
+		t.Fatalf("rotate tick = %+v, want rotate b->a", res)
+	}
+	if got := f.exported(); !sameToken(got, tokenFor("a")) {
+		t.Fatalf("export content not a token: %s", got)
+	}
+}
+
+func TestTickAdoptsRefreshedTokenAndReexports(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.setUsage("a", 60, 60, "2026-12-28T00:00:00Z")
+	f.saveState(&domain.State{Current: "a"})
+	if err := export.Token(f.d.ExportPath, tokenFor("a")); err != nil {
+		t.Fatal(err)
+	}
+	refreshed := json.RawMessage(strings.Replace(string(tokenFor("a")), "access-a", "access-a-new", 1))
+	if err := os.WriteFile(filepath.Join(f.fakeDir, "a.rewrite"), refreshed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rotation != nil {
+		t.Fatalf("unexpected rotation: %+v", res.Rotation)
+	}
+	if !res.Exported {
+		t.Fatalf("expected re-export after token adoption: %+v", res)
+	}
+	if got := f.exported(); !sameToken(got, refreshed) {
+		t.Fatalf("export = %s, want refreshed token", got)
+	}
+	a, err := f.store.LoadAccount("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameToken(a.Token, refreshed) {
+		t.Fatalf("stored token not adopted: %s", a.Token)
+	}
+}
+
+func TestTickInvalidTokenMarksAndRotates(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.addAccount("b")
+	f.setUsage("b", 60, 60, "2026-12-28T00:00:00Z")
+	if err := os.WriteFile(filepath.Join(f.fakeDir, "a.fail"), []byte("Error: Please sign in to view account usage.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.saveState(&domain.State{Current: "a"})
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := f.store.LoadAccount("a")
+	if a.Health != domain.HealthInvalidToken || a.LastProbeOK {
+		t.Fatalf("a health = %s probe_ok=%v, want invalid_token", a.Health, a.LastProbeOK)
+	}
+	if res.Decision.TargetID != "b" || res.Rotation == nil || res.Rotation.To != "b" {
+		t.Fatalf("tick = %+v, want rotation to b", res)
+	}
+}
+
+func TestTickAllExhaustedKeepsExportAndSchedulesEarliestReset(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.addAccount("b")
+	resetA := f.now.Add(5 * time.Hour).Format(time.RFC3339)
+	resetB := f.now.Add(1 * time.Hour).Format(time.RFC3339)
+	f.setUsage("a", 0, 40, resetA)
+	f.setUsage("b", 0, 40, resetB)
+	f.saveState(&domain.State{Current: "a"})
+	if err := export.Token(f.d.ExportPath, tokenFor("a")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Decision.Exhausted || res.Decision.TargetID != "a" || res.Rotation != nil {
+		t.Fatalf("exhausted tick = %+v, want keep current a exhausted", res)
+	}
+	if got := f.exported(); !sameToken(got, tokenFor("a")) {
+		t.Fatalf("export changed while exhausted: %s", got)
+	}
+	wantNext := f.now.Add(1 * time.Hour)
+	gotNext, err := time.Parse(time.RFC3339, res.NextTick.Format(time.RFC3339))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotNext.Equal(wantNext) {
+		t.Fatalf("NextTick = %s, want %s", gotNext, wantNext)
+	}
+}
+
+func TestTickPinOverridesHigherScore(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.addAccount("b")
+	f.setUsage("a", 90, 90, "2026-12-28T00:00:00Z")
+	f.setUsage("b", 25, 25, "2026-12-28T00:00:00Z")
+	f.saveState(&domain.State{Current: "a", Pin: "b"})
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Decision.TargetID != "b" || res.Rotation == nil || res.Rotation.To != "b" {
+		t.Fatalf("pin tick = %+v, want pinned b", res)
+	}
+	res, err = f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Decision.TargetID != "b" || res.Rotation != nil {
+		t.Fatalf("second pin tick = %+v, want keep pinned b", res)
+	}
+}
+
+func TestTickSkipsProbeWhenFiveHourZeroUntilReset(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	reset := f.now.Add(2 * time.Hour).Format(time.RFC3339)
+	zero := 0
+	wd := 60
+	a, err := f.store.LoadAccount("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Quota = map[string]domain.QuotaGroup{
+		domain.GroupClaude: {Weekly: &wd, FiveHour: &zero, FiveHourReset: reset, Enabled: true},
+	}
+	if err := f.store.SaveAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	f.saveState(&domain.State{Current: "a"})
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Probed != 0 || res.Skipped != 1 {
+		t.Fatalf("tick probed=%d skipped=%d, want probe skipped", res.Probed, res.Skipped)
+	}
+}
+
+func TestTickProbeFailureKeepsHealthUntilMaxFailures(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	if err := os.WriteFile(filepath.Join(f.fakeDir, "a.fail"), []byte("network error\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.saveState(&domain.State{Current: "a"})
+	for i := 1; i <= 3; i++ {
+		if _, err := f.d.Tick(); err != nil {
+			t.Fatal(err)
+		}
+		a, _ := f.store.LoadAccount("a")
+		if !strings.Contains(a.LastError, "network error") {
+			t.Fatalf("LastError = %q, want network error", a.LastError)
+		}
+		if i < 3 && a.Health == domain.HealthUnreachable {
+			t.Fatalf("failures=%d health already unreachable", i)
+		}
+		if i == 3 && a.Health != domain.HealthUnreachable {
+			t.Fatalf("failures=%d health=%s, want unreachable", i, a.Health)
+		}
+	}
+}

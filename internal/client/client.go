@@ -1,0 +1,621 @@
+// Package client configures and runs the client-side token sync for agyquota.
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"agyquota/internal/atomicfile"
+	"agyquota/internal/domain"
+)
+
+const (
+	ModeSync = "sync"
+	ModeFile = "file"
+
+	defaultPollSeconds = 2
+	launchAgentLabel   = "ai.indo.agyquota.sync"
+	backupTokenName    = "backup-antigravity-oauth-token"
+	backupKeychainName = "keychain-backup.txt"
+	checkAgyTimeout    = 5 * time.Second
+)
+
+// ErrKeychainNotFound is returned when the requested keychain item does not exist.
+var ErrKeychainNotFound = errors.New("keychain item not found")
+
+// Config holds client-side sync configuration.
+type Config struct {
+	Mode        string `json:"mode"`
+	Mount       string `json:"mount"`
+	LocalToken  string `json:"local_token"`
+	PollSeconds int    `json:"poll_seconds"`
+	NoKeychain  bool   `json:"no_keychain,omitempty"`
+}
+
+// Keychain abstracts reading and writing the OS credential store entry.
+type Keychain interface {
+	Read() (string, error)
+	Write(value string) error
+}
+
+// SecurityKeychain accesses the macOS Keychain via the security CLI.
+type SecurityKeychain struct {
+	Service string
+	Account string
+	Bin     string
+}
+
+// DefaultTokenPath returns ~/.gemini/antigravity-cli/antigravity-oauth-token.
+func DefaultTokenPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(".gemini", "antigravity-cli", "antigravity-oauth-token")
+	}
+	return filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+}
+
+// DefaultConfigPath returns ~/.config/agyquota/client.json.
+func DefaultConfigPath() string {
+	return filepath.Join(DefaultBackupDir(), "client.json")
+}
+
+// DefaultBackupDir returns ~/.config/agyquota.
+func DefaultBackupDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(".config", "agyquota")
+	}
+	return filepath.Join(home, ".config", "agyquota")
+}
+
+// LoadConfig reads and parses a client configuration JSON file.
+func LoadConfig(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read client config: %w", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse client config: %w", err)
+	}
+	return &cfg, nil
+}
+
+// SaveConfig atomically writes cfg to path with mode 0600.
+func SaveConfig(path string, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("client config is nil")
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal client config: %w", err)
+	}
+	data = append(data, '\n')
+	if err := atomicfile.WriteFile(path, data, 0o600); err != nil {
+		return fmt.Errorf("write client config: %w", err)
+	}
+	return nil
+}
+
+func (k *SecurityKeychain) bin() string {
+	if k.Bin != "" {
+		return k.Bin
+	}
+	return "security"
+}
+
+func (k *SecurityKeychain) service() string {
+	if k.Service != "" {
+		return k.Service
+	}
+	return domain.KeychainService
+}
+
+func (k *SecurityKeychain) account() string {
+	if k.Account != "" {
+		return k.Account
+	}
+	return domain.KeychainAccount
+}
+
+// Read returns the raw keychain password value with trailing newlines trimmed.
+// A non-zero exit status from security wraps ErrKeychainNotFound.
+func (k *SecurityKeychain) Read() (string, error) {
+	cmd := exec.Command(k.bin(), "find-generic-password", "-s", k.service(), "-a", k.account(), "-w")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return "", fmt.Errorf("%w: %v", ErrKeychainNotFound, err)
+		}
+		return "", fmt.Errorf("run keychain read: %w", err)
+	}
+	return strings.TrimRight(stdout.String(), "\r\n"), nil
+}
+
+// Write stores value via `security -i` so the value stays off argv.
+func (k *SecurityKeychain) Write(value string) error {
+	if strings.ContainsAny(value, "\"\r\n") {
+		return errors.New("keychain value contains invalid control or quote characters")
+	}
+	if strings.ContainsAny(k.service(), "\"\r\n") || strings.ContainsAny(k.account(), "\"\r\n") {
+		return errors.New("keychain service or account contains invalid control or quote characters")
+	}
+	line := fmt.Sprintf("add-generic-password -U -s %q -a %q -w %q\n", k.service(), k.account(), value)
+	cmd := exec.Command(k.bin(), "-i")
+	cmd.Stdin = strings.NewReader(line)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return fmt.Errorf("keychain write failed: %s: %w", msg, err)
+		}
+		return fmt.Errorf("keychain write failed: %w", err)
+	}
+	return nil
+}
+
+// Options configures Setup.
+type Options struct {
+	Mount        string
+	Mode         string
+	LocalToken   string
+	ConfigPath   string
+	NoKeychain   bool
+	InstallAgent bool
+	BinaryPath   string
+	Keychain     Keychain
+}
+
+// Setup validates options, backs up existing credentials once, configures the
+// chosen mode, and optionally installs a LaunchAgent on darwin.
+func Setup(opts Options) (*Config, string, error) {
+	mode := opts.Mode
+	if mode == "" {
+		mode = ModeSync
+	}
+	if mode != ModeSync && mode != ModeFile {
+		return nil, "", fmt.Errorf("invalid mode %q (want %q or %q)", mode, ModeSync, ModeFile)
+	}
+	if strings.TrimSpace(opts.Mount) == "" {
+		return nil, "", errors.New("mount path is required")
+	}
+	mountData, err := os.ReadFile(opts.Mount)
+	if err != nil {
+		return nil, "", fmt.Errorf("read mount token: %w", err)
+	}
+	if err := domain.ValidateToken(mountData); err != nil {
+		return nil, "", fmt.Errorf("invalid mount token: %w", err)
+	}
+
+	localToken := opts.LocalToken
+	if localToken == "" {
+		localToken = DefaultTokenPath()
+	}
+	configPath := opts.ConfigPath
+	if configPath == "" {
+		configPath = DefaultConfigPath()
+	}
+	configDir := filepath.Dir(configPath)
+
+	var summary []string
+
+	backupTokenPath := filepath.Join(configDir, backupTokenName)
+	if info, statErr := os.Lstat(localToken); statErr == nil && info.Mode()&os.ModeSymlink == 0 {
+		if _, err := os.Stat(backupTokenPath); errors.Is(err, os.ErrNotExist) {
+			raw, readErr := os.ReadFile(localToken)
+			if readErr != nil {
+				return nil, "", fmt.Errorf("read existing local token for backup: %w", readErr)
+			}
+			if err := atomicfile.WriteFile(backupTokenPath, raw, 0o600); err != nil {
+				return nil, "", fmt.Errorf("backup local token: %w", err)
+			}
+			summary = append(summary, fmt.Sprintf("backed up local token to %s", backupTokenPath))
+		} else if err != nil {
+			return nil, "", fmt.Errorf("stat backup token: %w", err)
+		} else {
+			summary = append(summary, fmt.Sprintf("local token backup already exists at %s", backupTokenPath))
+		}
+	} else if statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		if _, err := os.Stat(backupTokenPath); errors.Is(err, os.ErrNotExist) {
+			if raw, readErr := os.ReadFile(localToken); readErr == nil {
+				if err := atomicfile.WriteFile(backupTokenPath, raw, 0o600); err != nil {
+					return nil, "", fmt.Errorf("backup local token: %w", err)
+				}
+				summary = append(summary, fmt.Sprintf("backed up local token to %s", backupTokenPath))
+			}
+		} else if err == nil {
+			summary = append(summary, fmt.Sprintf("local token backup already exists at %s", backupTokenPath))
+		}
+	}
+
+	kc := opts.Keychain
+	if !opts.NoKeychain && kc == nil {
+		kc = &SecurityKeychain{
+			Service: domain.KeychainService,
+			Account: domain.KeychainAccount,
+		}
+	}
+
+	if !opts.NoKeychain && kc != nil {
+		backupKCPath := filepath.Join(configDir, backupKeychainName)
+		if _, err := os.Stat(backupKCPath); errors.Is(err, os.ErrNotExist) {
+			raw, readErr := kc.Read()
+			if readErr == nil {
+				if err := atomicfile.WriteFile(backupKCPath, []byte(raw), 0o600); err != nil {
+					return nil, "", fmt.Errorf("backup keychain value: %w", err)
+				}
+				summary = append(summary, fmt.Sprintf("backed up keychain item to %s", backupKCPath))
+			} else if errors.Is(readErr, ErrKeychainNotFound) {
+				summary = append(summary, "no existing keychain item to back up")
+			} else {
+				summary = append(summary, fmt.Sprintf("keychain backup skipped: %v", readErr))
+			}
+		} else if err == nil {
+			summary = append(summary, fmt.Sprintf("keychain backup already exists at %s", backupKCPath))
+		}
+	}
+
+	cfg := &Config{
+		Mode:        mode,
+		Mount:       opts.Mount,
+		LocalToken:  localToken,
+		PollSeconds: defaultPollSeconds,
+		NoKeychain:  opts.NoKeychain,
+	}
+
+	switch mode {
+	case ModeFile:
+		if err := os.MkdirAll(filepath.Dir(localToken), 0o700); err != nil {
+			return nil, "", fmt.Errorf("create local token dir: %w", err)
+		}
+		if err := os.Remove(localToken); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("remove local token before symlink: %w", err)
+		}
+		if err := os.Symlink(opts.Mount, localToken); err != nil {
+			return nil, "", fmt.Errorf("symlink local token to mount: %w", err)
+		}
+		if err := SaveConfig(configPath, cfg); err != nil {
+			return nil, "", err
+		}
+		summary = append(summary, fmt.Sprintf("linked %s -> %s", localToken, opts.Mount))
+		summary = append(summary, fmt.Sprintf("saved client config to %s (mode=file)", configPath))
+		if runtime.GOOS == "darwin" {
+			summary = append(summary, "note: on macOS, CLI agy reads Keychain before the token file; use mode=sync unless Keychain is unavailable")
+		}
+	case ModeSync:
+		if err := SaveConfig(configPath, cfg); err != nil {
+			return nil, "", err
+		}
+		summary = append(summary, fmt.Sprintf("saved client config to %s (mode=sync, poll=%ds)", configPath, cfg.PollSeconds))
+		syncer := &Syncer{
+			Config:   cfg,
+			Keychain: kc,
+		}
+		changed, syncErr := syncer.SyncOnce()
+		if syncErr != nil {
+			return nil, "", fmt.Errorf("initial sync: %w", syncErr)
+		}
+		if changed {
+			summary = append(summary, fmt.Sprintf("synced local token file %s from mount", localToken))
+		} else {
+			summary = append(summary, fmt.Sprintf("local token file %s already matches mount", localToken))
+		}
+		if !opts.NoKeychain && kc != nil {
+			summary = append(summary, fmt.Sprintf("synced keychain item %s/%s", domain.KeychainService, domain.KeychainAccount))
+		}
+	}
+
+	if opts.InstallAgent {
+		agentLine, err := installAgent(opts.BinaryPath)
+		if err != nil {
+			return nil, "", err
+		}
+		summary = append(summary, agentLine)
+	}
+
+	return cfg, strings.Join(summary, "\n"), nil
+}
+
+func installAgent(binaryPath string) (string, error) {
+	if runtime.GOOS != "darwin" {
+		if binaryPath == "" {
+			binaryPath = "agyquota"
+		}
+		return fmt.Sprintf("systemd unit example (~/.config/systemd/user/agyquota-sync.service):\n[Unit]\nDescription=agyquota client sync\n\n[Service]\nExecStart=%s client sync\nRestart=always\n\n[Install]\nWantedBy=default.target", binaryPath), nil
+	}
+	if binaryPath == "" {
+		return "", errors.New("binary path is required to install LaunchAgent")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", launchAgentLabel+".plist")
+	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>%s</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>client</string>
+    <string>sync</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+`, xmlEscape(launchAgentLabel), xmlEscape(binaryPath))
+	if err := atomicfile.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
+		return "", fmt.Errorf("write LaunchAgent plist: %w", err)
+	}
+	domainTarget := "gui/" + strconv.Itoa(os.Getuid())
+	cmd := exec.Command("launchctl", "bootstrap", domainTarget, plistPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Sprintf("wrote LaunchAgent plist %s (launchctl bootstrap failed: %v: %s)", plistPath, err, msg), nil
+		}
+		return fmt.Sprintf("wrote LaunchAgent plist %s (launchctl bootstrap failed: %v)", plistPath, err), nil
+	}
+	return fmt.Sprintf("installed and bootstrapped LaunchAgent %s", plistPath), nil
+}
+
+func xmlEscape(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		"\"", "&quot;",
+		"'", "&apos;",
+	)
+	return r.Replace(s)
+}
+
+// Syncer keeps the local token file and optional keychain entry aligned with Mount.
+type Syncer struct {
+	Config   *Config
+	Keychain Keychain
+	Logf     func(format string, args ...any)
+}
+
+// SyncOnce validates the mount token, atomically updates LocalToken when changed,
+// and updates Keychain when configured. A keychain write failure returns an error
+// after the local file has already been updated.
+func (s *Syncer) SyncOnce() (bool, error) {
+	if s.Config == nil {
+		return false, errors.New("sync config is nil")
+	}
+	mountData, err := os.ReadFile(s.Config.Mount)
+	if err != nil {
+		return false, fmt.Errorf("read mount token: %w", err)
+	}
+	if err := domain.ValidateToken(mountData); err != nil {
+		return false, fmt.Errorf("invalid mount token: %w", err)
+	}
+
+	changed := false
+	localData, readErr := os.ReadFile(s.Config.LocalToken)
+	if readErr != nil || !bytes.Equal(localData, mountData) {
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			return false, fmt.Errorf("read local token: %w", readErr)
+		}
+		if err := atomicfile.WriteFile(s.Config.LocalToken, mountData, 0o600); err != nil {
+			return false, fmt.Errorf("write local token: %w", err)
+		}
+		changed = true
+	}
+
+	if !s.Config.NoKeychain && s.Keychain != nil {
+		needsWrite := false
+		rawKC, kcErr := s.Keychain.Read()
+		if kcErr != nil {
+			if !errors.Is(kcErr, ErrKeychainNotFound) {
+				return changed, fmt.Errorf("read keychain: %w", kcErr)
+			}
+			needsWrite = true
+		} else {
+			decoded, decErr := domain.DecodeKeychainValue(rawKC)
+			if decErr != nil || !bytes.Equal(decoded, mountData) {
+				needsWrite = true
+			}
+		}
+		if needsWrite {
+			if err := s.Keychain.Write(domain.EncodeKeychainValue(mountData)); err != nil {
+				return changed, fmt.Errorf("write keychain: %w", err)
+			}
+		}
+	}
+
+	return changed, nil
+}
+
+// SyncLoop runs SyncOnce on every PollSeconds tick (minimum 1 second) until ctx is canceled.
+func (s *Syncer) SyncLoop(ctx context.Context) error {
+	if s.Config == nil {
+		return errors.New("sync config is nil")
+	}
+	interval := time.Duration(s.Config.PollSeconds) * time.Second
+	if interval < time.Second {
+		interval = time.Second
+	}
+	return s.syncLoopWithInterval(ctx, interval)
+}
+
+func (s *Syncer) syncLoopWithInterval(ctx context.Context, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			changed, err := s.SyncOnce()
+			if err != nil {
+				if s.Logf != nil {
+					s.Logf("sync error: %v", err)
+				}
+				continue
+			}
+			if changed && s.Logf != nil {
+				s.Logf("synced local token from mount")
+			}
+		}
+	}
+}
+
+// CheckResult summarizes client health checks.
+type CheckResult struct {
+	OK      bool
+	Details []string
+}
+
+// Check verifies mount validity, local token alignment, keychain alignment,
+// and `agy login --status` output without exposing token values.
+func Check(cfg *Config, kc Keychain, agyPath string) CheckResult {
+	res := CheckResult{OK: true}
+	if cfg == nil {
+		res.OK = false
+		res.Details = append(res.Details, "FAIL config: nil")
+		return res
+	}
+
+	mountData, err := os.ReadFile(cfg.Mount)
+	if err != nil {
+		res.OK = false
+		res.Details = append(res.Details, fmt.Sprintf("FAIL mount: %v", err))
+		return res
+	}
+	if err := domain.ValidateToken(mountData); err != nil {
+		res.OK = false
+		res.Details = append(res.Details, fmt.Sprintf("FAIL mount token invalid: %v", err))
+		return res
+	}
+	res.Details = append(res.Details, fmt.Sprintf("OK mount valid (%s)", cfg.Mount))
+
+	switch cfg.Mode {
+	case ModeFile:
+		info, lstatErr := os.Lstat(cfg.LocalToken)
+		if lstatErr != nil {
+			res.OK = false
+			res.Details = append(res.Details, fmt.Sprintf("FAIL local token: %v", lstatErr))
+		} else if info.Mode()&os.ModeSymlink == 0 {
+			res.OK = false
+			res.Details = append(res.Details, fmt.Sprintf("FAIL local token %s is not a symlink", cfg.LocalToken))
+		} else {
+			target, readlinkErr := os.Readlink(cfg.LocalToken)
+			if readlinkErr != nil {
+				res.OK = false
+				res.Details = append(res.Details, fmt.Sprintf("FAIL readlink %s: %v", cfg.LocalToken, readlinkErr))
+			} else {
+				resolved := target
+				if !filepath.IsAbs(resolved) {
+					resolved = filepath.Join(filepath.Dir(cfg.LocalToken), target)
+				}
+				resolvedClean := filepath.Clean(resolved)
+				mountClean := filepath.Clean(cfg.Mount)
+				if absR, err := filepath.EvalSymlinks(cfg.LocalToken); err == nil {
+					if absM, errM := filepath.EvalSymlinks(cfg.Mount); errM == nil {
+						resolvedClean = absR
+						mountClean = absM
+					}
+				}
+				localData, readErr := os.ReadFile(cfg.LocalToken)
+				if resolvedClean != mountClean {
+					res.OK = false
+					res.Details = append(res.Details, fmt.Sprintf("FAIL symlink %s points to %s (want %s)", cfg.LocalToken, target, cfg.Mount))
+				} else if readErr != nil {
+					res.OK = false
+					res.Details = append(res.Details, fmt.Sprintf("FAIL read symlinked token: %v", readErr))
+				} else if !bytes.Equal(localData, mountData) {
+					res.OK = false
+					res.Details = append(res.Details, "FAIL symlinked token bytes differ from mount")
+				} else {
+					res.Details = append(res.Details, fmt.Sprintf("OK symlink %s -> %s", cfg.LocalToken, cfg.Mount))
+				}
+			}
+		}
+	case ModeSync:
+		localData, readErr := os.ReadFile(cfg.LocalToken)
+		if readErr != nil {
+			res.OK = false
+			res.Details = append(res.Details, fmt.Sprintf("FAIL local token: %v", readErr))
+		} else if !bytes.Equal(localData, mountData) {
+			res.OK = false
+			res.Details = append(res.Details, "FAIL local token bytes differ from mount")
+		} else {
+			res.Details = append(res.Details, fmt.Sprintf("OK local token matches mount (%s)", cfg.LocalToken))
+		}
+	default:
+		res.OK = false
+		res.Details = append(res.Details, fmt.Sprintf("FAIL unknown mode %q", cfg.Mode))
+	}
+
+	if !cfg.NoKeychain {
+		if kc == nil {
+			res.OK = false
+			res.Details = append(res.Details, "FAIL keychain check: keychain is nil")
+		} else {
+			rawKC, kcErr := kc.Read()
+			if kcErr != nil {
+				res.OK = false
+				res.Details = append(res.Details, fmt.Sprintf("FAIL keychain read: %v", kcErr))
+			} else {
+				decoded, decErr := domain.DecodeKeychainValue(rawKC)
+				if decErr != nil {
+					res.OK = false
+					res.Details = append(res.Details, fmt.Sprintf("FAIL keychain decode: %v", decErr))
+				} else if !bytes.Equal(decoded, mountData) {
+					res.OK = false
+					res.Details = append(res.Details, "FAIL keychain token bytes differ from mount")
+				} else {
+					res.Details = append(res.Details, "OK keychain token matches mount")
+				}
+			}
+		}
+	}
+
+	if agyPath == "" {
+		agyPath = "agy"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), checkAgyTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, agyPath, "login", "--status")
+	out, cmdErr := cmd.CombinedOutput()
+	outStr := strings.TrimSpace(string(out))
+	if cmdErr != nil {
+		res.OK = false
+		if outStr != "" {
+			res.Details = append(res.Details, fmt.Sprintf("FAIL agy login --status: %v (%s)", cmdErr, outStr))
+		} else {
+			res.Details = append(res.Details, fmt.Sprintf("FAIL agy login --status: %v", cmdErr))
+		}
+	} else if !strings.HasPrefix(outStr, "Signed in as") {
+		res.OK = false
+		res.Details = append(res.Details, fmt.Sprintf("FAIL agy login --status unexpected output: %q", outStr))
+	} else {
+		res.Details = append(res.Details, fmt.Sprintf("OK agy status: %s", outStr))
+	}
+
+	return res
+}

@@ -1,0 +1,281 @@
+// Package daemon implements the rotation tick loop.
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"agyquota/internal/domain"
+	"agyquota/internal/export"
+	"agyquota/internal/policy"
+	"agyquota/internal/probe"
+	"agyquota/internal/store"
+)
+
+// Daemon probes accounts, selects one and updates the shared export file.
+type Daemon struct {
+	Store      *store.Store
+	Runner     *probe.Runner
+	ExportPath string
+	Logf       func(format string, args ...any)
+	Now        func() time.Time
+}
+
+// TickResult summarizes one tick.
+type TickResult struct {
+	Probed   int
+	Skipped  int
+	Exported bool
+	Rotation *domain.LastRotation
+	Decision policy.Decision
+	NextTick time.Time
+	Errors   []string
+}
+
+func (d *Daemon) logf(format string, args ...any) {
+	if d.Logf != nil {
+		d.Logf(format, args...)
+	}
+}
+
+func (d *Daemon) now() time.Time {
+	if d.Now != nil {
+		return d.Now()
+	}
+	return time.Now()
+}
+
+func (d *Daemon) exportPath() string {
+	if d.ExportPath != "" {
+		return d.ExportPath
+	}
+	return d.Store.ExportPath()
+}
+
+func parseTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// probeDue reports whether an account should be probed now.
+// Accounts whose five-hour limit is 0 wait until the reset time (plan §4).
+func probeDue(a *domain.Account, now time.Time) bool {
+	buffer := 5 * time.Second
+	for _, g := range a.Quota {
+		if g.FiveHour != nil && *g.FiveHour == 0 {
+			if t := parseTime(g.FiveHourReset); !t.IsZero() && t.Add(buffer).After(now) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (d *Daemon) audit(v any) {
+	if err := d.Store.AppendAudit(v); err != nil {
+		d.logf("audit append failed: %v", err)
+	}
+}
+
+// ProbeAccount probes one account, updates its quota/health/token and saves it.
+// The caller must hold the store lock.
+func (d *Daemon) ProbeAccount(a *domain.Account, maxFailures int, now time.Time) error {
+	prevHealth := a.Health
+	prevFailures := a.ConsecutiveFailures
+	prevEmail := a.Email
+	r, perr := d.Runner.Probe(d.Store.ProbeDir(a.ID), a.Token)
+	a.LastProbeAt = now.UTC().Format(time.RFC3339)
+	if perr == nil {
+		a.Quota = r.Quota
+		a.LastProbeOK = true
+		a.LastError = ""
+		a.ConsecutiveFailures = 0
+		a.Health = domain.HealthOK
+		if r.Adopted {
+			a.Token = r.TokenJSON
+			d.audit(map[string]any{"at": a.LastProbeAt, "event": "token_adopted", "account": a.ID})
+		}
+		if r.Email != "" {
+			switch {
+			case a.Email == "":
+				a.Email = r.Email
+			case !strings.EqualFold(a.Email, r.Email):
+				a.Health = domain.HealthStorageMismatch
+				a.LastProbeOK = false
+				a.LastError = fmt.Sprintf("probe email %s does not match stored %s", r.Email, a.Email)
+			}
+		}
+	} else {
+		a.LastProbeOK = false
+		a.ConsecutiveFailures++
+		a.LastError = perr.Error()
+		if errors.Is(perr, probe.ErrInvalidToken) {
+			a.Health = domain.HealthInvalidToken
+		} else if a.ConsecutiveFailures >= maxFailures {
+			a.Health = domain.HealthUnreachable
+		} else if a.Health == "" {
+			a.Health = domain.HealthOK
+		}
+		d.logf("probe %s failed: %v", a.ID, perr)
+	}
+	if a.Health != prevHealth || a.Email != prevEmail || (a.ConsecutiveFailures == maxFailures && prevFailures != a.ConsecutiveFailures) {
+		d.audit(map[string]any{
+			"at":         a.LastProbeAt,
+			"event":      "probe",
+			"account":    a.ID,
+			"health":     a.Health,
+			"last_error": a.LastError,
+		})
+	}
+	return d.Store.SaveAccount(a)
+}
+
+// Tick runs one probe/select/export cycle under the store lock.
+func (d *Daemon) Tick() (TickResult, error) {
+	var res TickResult
+	unlock, err := d.Store.Lock()
+	if err != nil {
+		return res, err
+	}
+	defer unlock()
+
+	st, err := d.Store.LoadState()
+	if err != nil {
+		return res, err
+	}
+	accounts, err := d.Store.ListAccounts()
+	if err != nil {
+		return res, err
+	}
+	now := d.now()
+
+	for _, a := range accounts {
+		if !probeDue(a, now) {
+			res.Skipped++
+			continue
+		}
+		res.Probed++
+		if err := d.ProbeAccount(a, st.Policy.MaxConsecutiveFailures, now); err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("save %s: %v", a.ID, err))
+		}
+	}
+
+	dec := policy.Decide(st, accounts, now)
+	res.Decision = dec
+
+	var target *domain.Account
+	if dec.TargetID != "" {
+		for _, a := range accounts {
+			if a.ID == dec.TargetID {
+				target = a
+				break
+			}
+		}
+	}
+
+	if target != nil {
+		curBytes, _ := export.Read(d.exportPath())
+		needWrite := !bytes.Equal(curBytes, target.Token) || target.ID != st.Current
+		if needWrite {
+			if err := export.Token(d.exportPath(), target.Token); err != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("export: %v", err))
+				d.logf("export failed: %v", err)
+			} else {
+				res.Exported = true
+				if target.ID != st.Current {
+					lr := &domain.LastRotation{
+						At:     now.UTC().Format(time.RFC3339),
+						From:   st.Current,
+						To:     target.ID,
+						Reason: dec.Reason,
+					}
+					st.Current = target.ID
+					st.LastRotation = lr
+					res.Rotation = lr
+					d.audit(map[string]any{
+						"at":     lr.At,
+						"event":  "rotate",
+						"from":   lr.From,
+						"to":     lr.To,
+						"reason": lr.Reason,
+					})
+				} else {
+					d.audit(map[string]any{
+						"at":      now.UTC().Format(time.RFC3339),
+						"event":   "export",
+						"account": target.ID,
+						"reason":  "token content changed",
+					})
+				}
+			}
+		}
+	} else if dec.Exhausted && st.Current == "" {
+		res.Exported = false
+	}
+
+	base := now.Add(time.Duration(st.Policy.PollSeconds) * time.Second)
+	next := base
+	if !dec.NextReset.IsZero() && dec.NextReset.After(now) {
+		if dec.Exhausted && target == nil {
+			next = dec.NextReset
+		} else if dec.Exhausted {
+			next = dec.NextReset
+		} else if dec.NextReset.Before(next) {
+			next = dec.NextReset
+		}
+	}
+	st.NextTick = next.UTC().Format(time.RFC3339)
+	if err := d.Store.SaveState(st); err != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("save state: %v", err))
+	}
+	res.NextTick = next
+	return res, nil
+}
+
+// Serve runs Tick forever, sleeping until NextTick or ctx cancellation.
+func (d *Daemon) Serve(ctx context.Context) error {
+	for {
+		res, err := d.Tick()
+		wait := 30 * time.Second
+		if err != nil {
+			d.logf("tick error: %v", err)
+		} else {
+			d.logf("tick: probed=%d skipped=%d exported=%v current=%s next=%s",
+				res.Probed, res.Skipped, res.Exported, res.Decision.TargetID, res.NextTick.Format(time.RFC3339))
+			if res.Rotation != nil {
+				d.logf("rotated: %s -> %s (%s)", res.Rotation.From, res.Rotation.To, res.Rotation.Reason)
+			}
+			for _, e := range res.Errors {
+				d.logf("tick error: %s", e)
+			}
+			if !res.NextTick.IsZero() {
+				wait = time.Until(res.NextTick)
+			} else if d.Store != nil {
+				st, lerr := d.Store.LoadState()
+				if lerr == nil && st.Policy.PollSeconds > 0 {
+					wait = time.Duration(st.Policy.PollSeconds) * time.Second
+				}
+			}
+		}
+		if wait < time.Second {
+			wait = time.Second
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+	}
+}
