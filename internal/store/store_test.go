@@ -138,7 +138,7 @@ func TestStateDefaultMergeAndSave(t *testing.T) {
 		t.Fatalf("zero policy merge = %#v, want current=acct-01 and default policy %#v", st, def)
 	}
 
-	if err := os.WriteFile(s.StatePath(), []byte(`{"current":"acct-02","policy":{"poll_seconds":30,"margin":0}}`), 0o600); err != nil {
+	if err := os.WriteFile(s.StatePath(), []byte(`{"current":"acct-02","policy":{"poll_seconds":45,"margin":0}}`), 0o600); err != nil {
 		t.Fatalf("write partial state: %v", err)
 	}
 	st, err = s.LoadState()
@@ -146,7 +146,7 @@ func TestStateDefaultMergeAndSave(t *testing.T) {
 		t.Fatalf("LoadState partial: %v", err)
 	}
 	want := def
-	want.PollSeconds = 30
+	want.PollSeconds = 45
 	want.Margin = 0
 	if st.Policy != want {
 		t.Fatalf("partial policy merge = %#v, want %#v", st.Policy, want)
@@ -167,7 +167,7 @@ func TestStateDefaultMergeAndSave(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadState reloaded: %v", err)
 	}
-	if reloaded.Pin != "acct-02" || reloaded.Policy.PollSeconds != 30 || reloaded.Policy.Margin != 0 {
+	if reloaded.Pin != "acct-02" || reloaded.Policy.PollSeconds != 45 || reloaded.Policy.Margin != 0 {
 		t.Fatalf("reloaded state mismatch: %#v", reloaded)
 	}
 }
@@ -222,4 +222,55 @@ func TestLockUnlock(t *testing.T) {
 		t.Fatalf("second Lock after unlock: %v", err)
 	}
 	unlock2()
+}
+
+func TestStatePresenceBasedPolicyDefaults(t *testing.T) {
+	s := New(t.TempDir())
+	def := domain.DefaultPolicy()
+
+	cases := []struct {
+		name string
+		raw  string
+		want domain.Policy
+	}{
+		{
+			name: "omitted margin fills default while present target_group is honored",
+			raw:  `{"policy":{"target_group":"Gemini Models"}}`,
+			want: func() domain.Policy { p := def; p.TargetGroup = domain.GroupGemini; return p }(),
+		},
+		{
+			name: "explicit zero thresholds and margin are preserved",
+			raw:  `{"policy":{"rotate_below":0,"sticky_above":0,"margin":0}}`,
+			want: func() domain.Policy { p := def; p.RotateBelow = 0; p.StickyAbove = 0; p.Margin = 0; return p }(),
+		},
+		{
+			name: "negative percentages fall back to defaults",
+			raw:  `{"policy":{"rotate_below":-1,"margin":-2}}`,
+			want: def,
+		},
+		{
+			name: "null policy fields behave as missing",
+			raw:  `{"policy":{"target_group":"Gemini Models","margin":null,"rotate_below":null}}`,
+			want: func() domain.Policy { p := def; p.TargetGroup = domain.GroupGemini; return p }(),
+		},
+		{
+			name: "out-of-range percentages fall back to defaults",
+			raw:  `{"policy":{"rotate_below":150,"sticky_above":200}}`,
+			want: def,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(s.StatePath(), []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			st, err := s.LoadState()
+			if err != nil {
+				t.Fatalf("LoadState: %v", err)
+			}
+			if st.Policy != tc.want {
+				t.Fatalf("policy = %#v, want %#v", st.Policy, tc.want)
+			}
+		})
+	}
 }

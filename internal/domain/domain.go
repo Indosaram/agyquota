@@ -51,12 +51,12 @@ type Policy struct {
 	MaxConsecutiveFailures int    `json:"max_consecutive_failures"`
 }
 
-// DefaultPolicy returns the plan's default rotation policy.
+// DefaultPolicy returns the default rotation policy for multi-client headroom.
 func DefaultPolicy() Policy {
 	return Policy{
-		PollSeconds:            60,
-		RotateBelow:            10,
-		StickyAbove:            15,
+		PollSeconds:            30,
+		RotateBelow:            20,
+		StickyAbove:            20,
 		Margin:                 20,
 		TargetGroup:            GroupClaude,
 		ProbeTimeoutSeconds:    15,

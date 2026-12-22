@@ -63,11 +63,16 @@ func Decide(state *domain.State, accounts []*domain.Account, now time.Time) Deci
 	var curID, pinID string
 	if state != nil {
 		pol = state.Policy
+		if pol == (domain.Policy{}) {
+			pol = domain.DefaultPolicy()
+		} else if pol.TargetGroup == "" {
+			pol.TargetGroup = domain.DefaultPolicy().TargetGroup
+		}
 		curID = state.Current
 		pinID = state.Pin
 	}
 
-	nextReset := earliestFutureReset(accounts, now)
+	nextReset := earliestFutureReset(accounts, pol.TargetGroup, now)
 
 	var (
 		hasAny   bool
@@ -219,21 +224,26 @@ func parseReset(s string) time.Time {
 	return t
 }
 
-func earliestFutureReset(accounts []*domain.Account, now time.Time) time.Time {
+func earliestFutureReset(accounts []*domain.Account, targetGroup string, now time.Time) time.Time {
 	var earliest time.Time
 	for _, a := range accounts {
 		if a == nil {
 			continue
 		}
-		for _, q := range a.Quota {
-			for _, raw := range []string{q.WeeklyReset, q.FiveHourReset} {
-				t := parseReset(raw)
-				if t.IsZero() || !t.After(now) {
-					continue
-				}
-				if earliest.IsZero() || t.Before(earliest) {
-					earliest = t
-				}
+		if a.Health != "" && a.Health != domain.HealthOK {
+			continue
+		}
+		q, ok := a.Quota[targetGroup]
+		if !ok || !q.Enabled {
+			continue
+		}
+		for _, raw := range []string{q.WeeklyReset, q.FiveHourReset} {
+			t := parseReset(raw)
+			if t.IsZero() || !t.After(now) {
+				continue
+			}
+			if earliest.IsZero() || t.Before(earliest) {
+				earliest = t
 			}
 		}
 	}

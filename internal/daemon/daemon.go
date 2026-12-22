@@ -67,18 +67,46 @@ func parseTime(s string) time.Time {
 	return t
 }
 
-// probeDue reports whether an account should be probed now.
-// Accounts whose five-hour limit is 0 wait until the reset time (plan §4).
-func probeDue(a *domain.Account, now time.Time) bool {
-	buffer := 5 * time.Second
-	for _, g := range a.Quota {
-		if g.FiveHour != nil && *g.FiveHour == 0 {
-			if t := parseTime(g.FiveHourReset); !t.IsZero() && t.Add(buffer).After(now) {
-				return false
-			}
+const resetProbeBuffer = 5 * time.Second
+
+// probeDue reports whether an account should be probed now for targetGroup.
+// Only the target group is inspected. If the account is nil, the group is
+// missing or disabled, it has no zero limits, or any zero limit has a missing or
+// unparseable reset timestamp, the account is due immediately. When all zero
+// limits have valid reset timestamps, the account stays unusable until every
+// zero limit resets, so probing is skipped until max(reset)+5s (no early probe
+// when an earlier limit resets before a later one); once max(reset)+5s is
+// reached, probing is due. In a mixed past/future pair the future limit still
+// governs; a missing reset next to a future reset forces an immediate probe.
+func probeDue(a *domain.Account, targetGroup string, now time.Time) bool {
+	if a == nil {
+		return true
+	}
+	q, ok := a.Quota[targetGroup]
+	if !ok || !q.Enabled {
+		return true
+	}
+	var resets []string
+	if q.Weekly != nil && *q.Weekly == 0 {
+		resets = append(resets, q.WeeklyReset)
+	}
+	if q.FiveHour != nil && *q.FiveHour == 0 {
+		resets = append(resets, q.FiveHourReset)
+	}
+	if len(resets) == 0 {
+		return true
+	}
+	var maxReset time.Time
+	for _, raw := range resets {
+		t := parseTime(raw)
+		if t.IsZero() {
+			return true
+		}
+		if maxReset.IsZero() || t.After(maxReset) {
+			maxReset = t
 		}
 	}
-	return true
+	return !maxReset.Add(resetProbeBuffer).After(now)
 }
 
 func (d *Daemon) audit(v any) {
@@ -160,7 +188,7 @@ func (d *Daemon) Tick() (TickResult, error) {
 	now := d.now()
 
 	for _, a := range accounts {
-		if !probeDue(a, now) {
+		if !probeDue(a, st.Policy.TargetGroup, now) {
 			res.Skipped++
 			continue
 		}
@@ -226,12 +254,9 @@ func (d *Daemon) Tick() (TickResult, error) {
 	base := now.Add(time.Duration(st.Policy.PollSeconds) * time.Second)
 	next := base
 	if !dec.NextReset.IsZero() && dec.NextReset.After(now) {
-		if dec.Exhausted && target == nil {
-			next = dec.NextReset
-		} else if dec.Exhausted {
-			next = dec.NextReset
-		} else if dec.NextReset.Before(next) {
-			next = dec.NextReset
+		resetNext := dec.NextReset.Add(resetProbeBuffer)
+		if dec.Exhausted || resetNext.Before(next) {
+			next = resetNext
 		}
 	}
 	st.NextTick = next.UTC().Format(time.RFC3339)

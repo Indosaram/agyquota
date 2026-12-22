@@ -178,10 +178,10 @@ func (s *Store) ListAccounts() ([]*domain.Account, error) {
 }
 
 // LoadState reads state.json. When missing, it returns a default State.
-// For existing files, missing/non-positive policy fields (PollSeconds, RotateBelow,
-// StickyAbove, TargetGroup, ProbeTimeoutSeconds, MaxConsecutiveFailures) are filled
-// from domain.DefaultPolicy(). Margin is filled only when the entire Policy struct is
-// zero so an explicit Margin of 0 in a partially specified policy is preserved.
+// For existing files, each policy field is checked for presence in the JSON:
+// absent fields (or non-positive durations/counts and negative percentages) are
+// filled from domain.DefaultPolicy(), while explicitly present zeros such as
+// margin:0 or rotate_below:0 are preserved.
 func (s *Store) LoadState() (*domain.State, error) {
 	data, err := os.ReadFile(s.StatePath())
 	if err != nil {
@@ -194,26 +194,40 @@ func (s *Store) LoadState() (*domain.State, error) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return nil, fmt.Errorf("unmarshal state: %w", err)
 	}
+	var raw struct {
+		Policy map[string]json.RawMessage `json:"policy"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("unmarshal state policy keys: %w", err)
+	}
 	def := domain.DefaultPolicy()
-	if st.Policy == (domain.Policy{}) {
+	has := func(key string) bool {
+		v, ok := raw.Policy[key]
+		return ok && strings.TrimSpace(string(v)) != "null"
+	}
+	switch {
+	case len(raw.Policy) == 0:
 		st.Policy = def
-	} else {
-		if st.Policy.PollSeconds <= 0 {
+	default:
+		if !has("poll_seconds") || st.Policy.PollSeconds <= 0 {
 			st.Policy.PollSeconds = def.PollSeconds
 		}
-		if st.Policy.RotateBelow <= 0 {
+		if !has("rotate_below") || st.Policy.RotateBelow < 0 || st.Policy.RotateBelow > 100 {
 			st.Policy.RotateBelow = def.RotateBelow
 		}
-		if st.Policy.StickyAbove <= 0 {
+		if !has("sticky_above") || st.Policy.StickyAbove < 0 || st.Policy.StickyAbove > 100 {
 			st.Policy.StickyAbove = def.StickyAbove
 		}
-		if st.Policy.TargetGroup == "" {
+		if !has("margin") || st.Policy.Margin < 0 {
+			st.Policy.Margin = def.Margin
+		}
+		if !has("target_group") || st.Policy.TargetGroup == "" {
 			st.Policy.TargetGroup = def.TargetGroup
 		}
-		if st.Policy.ProbeTimeoutSeconds <= 0 {
+		if !has("probe_timeout_seconds") || st.Policy.ProbeTimeoutSeconds <= 0 {
 			st.Policy.ProbeTimeoutSeconds = def.ProbeTimeoutSeconds
 		}
-		if st.Policy.MaxConsecutiveFailures <= 0 {
+		if !has("max_consecutive_failures") || st.Policy.MaxConsecutiveFailures <= 0 {
 			st.Policy.MaxConsecutiveFailures = def.MaxConsecutiveFailures
 		}
 	}

@@ -135,15 +135,7 @@ func (f *fixture) addAccount(id string) {
 func (f *fixture) saveState(st *domain.State) {
 	f.t.Helper()
 	if st.Policy == (domain.Policy{}) {
-		st.Policy = domain.Policy{
-			PollSeconds:            60,
-			RotateBelow:            10,
-			StickyAbove:            15,
-			Margin:                 20,
-			TargetGroup:            domain.GroupClaude,
-			ProbeTimeoutSeconds:    5,
-			MaxConsecutiveFailures: 3,
-		}
+		st.Policy = domain.DefaultPolicy()
 	}
 	if st.Policy.TargetGroup == "" {
 		st.Policy.TargetGroup = domain.GroupClaude
@@ -289,7 +281,7 @@ func TestTickAllExhaustedKeepsExportAndSchedulesEarliestReset(t *testing.T) {
 	if got := f.exported(); !sameToken(got, tokenFor("a")) {
 		t.Fatalf("export changed while exhausted: %s", got)
 	}
-	wantNext := f.now.Add(1 * time.Hour)
+	wantNext := f.now.Add(1*time.Hour + 5*time.Second)
 	gotNext, err := time.Parse(time.RFC3339, res.NextTick.Format(time.RFC3339))
 	if err != nil {
 		t.Fatal(err)
@@ -348,6 +340,248 @@ func TestTickSkipsProbeWhenFiveHourZeroUntilReset(t *testing.T) {
 	}
 }
 
+func TestProbeDue(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	intPtr := func(v int) *int { return &v }
+	future1h := now.Add(1 * time.Hour).Format(time.RFC3339)
+	future3h := now.Add(3 * time.Hour).Format(time.RFC3339)
+	future3hNano := now.Add(3 * time.Hour).Format(time.RFC3339Nano)
+	past10s := now.Add(-10 * time.Second).Format(time.RFC3339)
+
+	tests := []struct {
+		name  string
+		acct  *domain.Account
+		group string
+		now   time.Time
+		want  bool
+	}{
+		{
+			name: "non-target group five_hour zero does not skip target group with quota",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {Weekly: intPtr(80), FiveHour: intPtr(50), Enabled: true},
+				domain.GroupGemini: {Weekly: intPtr(80), FiveHour: intPtr(0), FiveHourReset: future3h, Enabled: true},
+			}},
+			group: domain.GroupClaude,
+			now:   now,
+			want:  true,
+		},
+		{
+			name: "target group weekly zero with future reset skips before buffer end",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {Weekly: intPtr(0), WeeklyReset: future1h, FiveHour: intPtr(50), Enabled: true},
+			}},
+			group: domain.GroupClaude,
+			now:   now.Add(1*time.Hour + 4*time.Second),
+			want:  false,
+		},
+		{
+			name: "target group weekly zero probes at reset plus buffer",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {Weekly: intPtr(0), WeeklyReset: future1h, FiveHour: intPtr(50), Enabled: true},
+			}},
+			group: domain.GroupClaude,
+			now:   now.Add(1*time.Hour + 5*time.Second),
+			want:  true,
+		},
+		{
+			name: "both zero uses max reset and does not probe early after shorter reset",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {
+					Weekly:        intPtr(0),
+					WeeklyReset:   future3hNano,
+					FiveHour:      intPtr(0),
+					FiveHourReset: future1h,
+					Enabled:       true,
+				},
+			}},
+			group: domain.GroupClaude,
+			now:   now.Add(1*time.Hour + 10*time.Second),
+			want:  false,
+		},
+		{
+			name: "both zero still skips just before max reset buffer",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {
+					Weekly:        intPtr(0),
+					WeeklyReset:   future3h,
+					FiveHour:      intPtr(0),
+					FiveHourReset: future1h,
+					Enabled:       true,
+				},
+			}},
+			group: domain.GroupClaude,
+			now:   now.Add(3*time.Hour + 4*time.Second),
+			want:  false,
+		},
+		{
+			name: "both zero probes at max reset buffer",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {
+					Weekly:        intPtr(0),
+					WeeklyReset:   future3h,
+					FiveHour:      intPtr(0),
+					FiveHourReset: future1h,
+					Enabled:       true,
+				},
+			}},
+			group: domain.GroupClaude,
+			now:   now.Add(3*time.Hour + 5*time.Second),
+			want:  true,
+		},
+		{
+			name: "both zero with five_hour reset later than weekly uses max reset",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {
+					Weekly:        intPtr(0),
+					WeeklyReset:   future1h,
+					FiveHour:      intPtr(0),
+					FiveHourReset: future3h,
+					Enabled:       true,
+				},
+			}},
+			group: domain.GroupClaude,
+			now:   now.Add(2 * time.Hour),
+			want:  false,
+		},
+		{
+			name: "missing reset on zero weekly probes",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {Weekly: intPtr(0), FiveHour: intPtr(50), Enabled: true},
+			}},
+			group: domain.GroupClaude,
+			now:   now,
+			want:  true,
+		},
+		{
+			name: "unparseable reset on zero five_hour probes",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {Weekly: intPtr(50), FiveHour: intPtr(0), FiveHourReset: "not-a-time", Enabled: true},
+			}},
+			group: domain.GroupClaude,
+			now:   now,
+			want:  true,
+		},
+		{
+			name: "both zero with one missing reset probes even when other reset is future",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {Weekly: intPtr(0), WeeklyReset: future3h, FiveHour: intPtr(0), Enabled: true},
+			}},
+			group: domain.GroupClaude,
+			now:   now,
+			want:  true,
+		},
+		{
+			name: "reset already passed probes",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {Weekly: intPtr(0), WeeklyReset: past10s, FiveHour: intPtr(50), Enabled: true},
+			}},
+			group: domain.GroupClaude,
+			now:   now,
+			want:  true,
+		},
+		{
+			name: "disabled target group probes even with zero limits and future resets",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupClaude: {Weekly: intPtr(0), WeeklyReset: future3h, FiveHour: intPtr(0), FiveHourReset: future3h, Enabled: false},
+			}},
+			group: domain.GroupClaude,
+			now:   now,
+			want:  true,
+		},
+		{
+			name: "missing target group probes",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupGemini: {Weekly: intPtr(0), WeeklyReset: future3h, FiveHour: intPtr(0), FiveHourReset: future3h, Enabled: true},
+			}},
+			group: domain.GroupClaude,
+			now:   now,
+			want:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := probeDue(tc.acct, tc.group, tc.now); got != tc.want {
+				t.Fatalf("probeDue() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTickNonTargetZeroDoesNotSkip(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.setUsage("a", 70, 70, f.now.Add(24*time.Hour).Format(time.RFC3339))
+	zero := 0
+	fifty := 50
+	eighty := 80
+	a, err := f.store.LoadAccount("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Quota = map[string]domain.QuotaGroup{
+		domain.GroupClaude: {Weekly: &eighty, FiveHour: &fifty, Enabled: true},
+		domain.GroupGemini: {Weekly: &eighty, FiveHour: &zero, FiveHourReset: f.now.Add(2 * time.Hour).Format(time.RFC3339), Enabled: true},
+	}
+	if err := f.store.SaveAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	f.saveState(&domain.State{Current: "a"})
+
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Probed != 1 || res.Skipped != 0 {
+		t.Fatalf("tick probed=%d skipped=%d, want probed=1 skipped=0", res.Probed, res.Skipped)
+	}
+}
+
+func TestTickBothZeroWaitsForMaxReset(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.setUsage("a", 60, 60, f.now.Add(24*time.Hour).Format(time.RFC3339))
+	zero := 0
+	shortReset := f.now.Add(1 * time.Hour)
+	longReset := f.now.Add(3 * time.Hour)
+	a, err := f.store.LoadAccount("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Quota = map[string]domain.QuotaGroup{
+		domain.GroupClaude: {
+			Weekly:        &zero,
+			WeeklyReset:   longReset.Format(time.RFC3339),
+			FiveHour:      &zero,
+			FiveHourReset: shortReset.Format(time.RFC3339),
+			Enabled:       true,
+		},
+	}
+	if err := f.store.SaveAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	f.saveState(&domain.State{Current: "a"})
+
+	clock := shortReset.Add(10 * time.Second)
+	f.d.Now = func() time.Time { return clock }
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Probed != 0 || res.Skipped != 1 {
+		t.Fatalf("between resets: probed=%d skipped=%d, want skipped", res.Probed, res.Skipped)
+	}
+
+	clock = longReset.Add(5 * time.Second)
+	res, err = f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Probed != 1 || res.Skipped != 0 {
+		t.Fatalf("after max reset: probed=%d skipped=%d, want probed", res.Probed, res.Skipped)
+	}
+}
+
 func TestTickProbeFailureKeepsHealthUntilMaxFailures(t *testing.T) {
 	f := newFixture(t)
 	f.addAccount("a")
@@ -369,5 +603,58 @@ func TestTickProbeFailureKeepsHealthUntilMaxFailures(t *testing.T) {
 		if i == 3 && a.Health != domain.HealthUnreachable {
 			t.Fatalf("failures=%d health=%s, want unreachable", i, a.Health)
 		}
+	}
+}
+
+func TestProbeDueNilAccount(t *testing.T) {
+	if !probeDue(nil, domain.GroupClaude, time.Now()) {
+		t.Fatal("probeDue(nil) = false, want true")
+	}
+}
+
+func TestTickNonTargetResetDoesNotHijackNextTick(t *testing.T) {
+	f := newFixture(t)
+	zero := 0
+	fiveHourReset := f.now.Add(5 * time.Hour).Format(time.RFC3339)
+	geminiReset := f.now.Add(10 * time.Second).Format(time.RFC3339)
+	a := &domain.Account{
+		ID:      "a",
+		Email:   "a@example.com",
+		Token:   tokenFor("a"),
+		AddedAt: f.now.Add(-time.Hour).Format(time.RFC3339),
+		Health:  domain.HealthOK,
+		Quota: map[string]domain.QuotaGroup{
+			domain.GroupClaude: {
+				Weekly:        &zero,
+				WeeklyReset:   fiveHourReset,
+				FiveHour:      &zero,
+				FiveHourReset: fiveHourReset,
+				Enabled:       true,
+			},
+			domain.GroupGemini: {
+				Weekly:        &zero,
+				WeeklyReset:   geminiReset,
+				FiveHour:      &zero,
+				FiveHourReset: geminiReset,
+				Enabled:       true,
+			},
+		},
+	}
+	if err := f.store.SaveAccount(a); err != nil {
+		t.Fatal(err)
+	}
+	f.saveState(&domain.State{Current: "a"})
+	if err := export.Token(f.d.ExportPath, tokenFor("a")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.d.Tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Decision.Exhausted {
+		t.Fatalf("decision = %+v, want exhausted", res.Decision)
+	}
+	if want := f.now.Add(5*time.Hour + 5*time.Second); !res.NextTick.Equal(want) {
+		t.Fatalf("NextTick = %v, want target reset + buffer %v (non-target reset must not schedule)", res.NextTick, want)
 	}
 }

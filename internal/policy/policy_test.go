@@ -217,43 +217,71 @@ func TestDecideCurrentUnusableRotates(t *testing.T) {
 	}
 }
 
+func TestDefaultPolicy(t *testing.T) {
+	got := domain.DefaultPolicy()
+	want := domain.Policy{
+		PollSeconds:            30,
+		RotateBelow:            20,
+		StickyAbove:            20,
+		Margin:                 20,
+		TargetGroup:            domain.GroupClaude,
+		ProbeTimeoutSeconds:    15,
+		MaxConsecutiveFailures: 3,
+	}
+	if got != want {
+		t.Fatalf("DefaultPolicy() = %+v, want %+v", got, want)
+	}
+}
+
 func TestDecideStickyKeep(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	accounts := []*domain.Account{
-		makeAccount("a", domain.HealthOK, intPtr(15), intPtr(15), true, "", ""),
+		makeAccount("a", domain.HealthOK, intPtr(20), intPtr(20), true, "", ""),
 		makeAccount("b", domain.HealthOK, intPtr(100), intPtr(100), true, "", ""),
 	}
 	d := Decide(defaultState("a", ""), accounts, now)
 	if d.TargetID != "a" || d.Rotate || d.Exhausted || !strings.Contains(d.Reason, "sticky") {
-		t.Fatalf("Decide(sticky at 15) = %+v, want target=a rotate=false sticky", d)
+		t.Fatalf("Decide(sticky at 20) = %+v, want target=a rotate=false sticky", d)
 	}
 }
 
 func TestDecideRotateBelowMarginSatisfied(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	accounts := []*domain.Account{
-		makeAccount("a", domain.HealthOK, intPtr(8), intPtr(8), true, "", ""),
-		makeAccount("b", domain.HealthOK, intPtr(28), intPtr(28), true, "", ""),
+		makeAccount("a", domain.HealthOK, intPtr(19), intPtr(19), true, "", ""),
+		makeAccount("b", domain.HealthOK, intPtr(39), intPtr(39), true, "", ""),
 	}
 	d := Decide(defaultState("a", ""), accounts, now)
 	if d.TargetID != "b" || !d.Rotate || d.Exhausted {
-		t.Fatalf("Decide(margin exact) = %+v, want target=b rotate=true", d)
+		t.Fatalf("Decide(margin exact at 19->39) = %+v, want target=b rotate=true", d)
 	}
-	if !strings.Contains(d.Reason, "8") || !strings.Contains(d.Reason, "28") {
+	if !strings.Contains(d.Reason, "19") || !strings.Contains(d.Reason, "39") {
 		t.Fatalf("Decide(margin exact) reason %q missing scores", d.Reason)
 	}
 }
 
 func TestDecideMarginNotSatisfied(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
-	accounts := []*domain.Account{
-		makeAccount("a", domain.HealthOK, intPtr(8), intPtr(8), true, "", ""),
-		makeAccount("b", domain.HealthOK, intPtr(27), intPtr(27), true, "", ""),
-	}
-	d := Decide(defaultState("a", ""), accounts, now)
-	if d.TargetID != "a" || d.Rotate || d.Exhausted || !strings.Contains(d.Reason, "no better candidate") {
-		t.Fatalf("Decide(margin short) = %+v, want target=a rotate=false no better candidate", d)
-	}
+	t.Run("boundary 19 vs 38", func(t *testing.T) {
+		accounts := []*domain.Account{
+			makeAccount("a", domain.HealthOK, intPtr(19), intPtr(19), true, "", ""),
+			makeAccount("b", domain.HealthOK, intPtr(38), intPtr(38), true, "", ""),
+		}
+		d := Decide(defaultState("a", ""), accounts, now)
+		if d.TargetID != "a" || d.Rotate || d.Exhausted || !strings.Contains(d.Reason, "no better candidate") {
+			t.Fatalf("Decide(margin short at 19->38) = %+v, want target=a rotate=false no better candidate", d)
+		}
+	})
+	t.Run("below 20 without margin", func(t *testing.T) {
+		accounts := []*domain.Account{
+			makeAccount("a", domain.HealthOK, intPtr(10), intPtr(10), true, "", ""),
+			makeAccount("b", domain.HealthOK, intPtr(29), intPtr(29), true, "", ""),
+		}
+		d := Decide(defaultState("a", ""), accounts, now)
+		if d.TargetID != "a" || d.Rotate || d.Exhausted || !strings.Contains(d.Reason, "no better candidate") {
+			t.Fatalf("Decide(margin short at 10->29) = %+v, want target=a rotate=false no better candidate", d)
+		}
+	})
 }
 
 func TestDecideBetweenRotateBelowAndStickyKeeps(t *testing.T) {
@@ -262,7 +290,10 @@ func TestDecideBetweenRotateBelowAndStickyKeeps(t *testing.T) {
 		makeAccount("a", domain.HealthOK, intPtr(12), intPtr(12), true, "", ""),
 		makeAccount("b", domain.HealthOK, intPtr(32), intPtr(32), true, "", ""),
 	}
-	d := Decide(defaultState("a", ""), accounts, now)
+	st := defaultState("a", "")
+	st.Policy.RotateBelow = 10
+	st.Policy.StickyAbove = 15
+	d := Decide(st, accounts, now)
 	if d.TargetID != "a" || d.Rotate || d.Exhausted {
 		t.Fatalf("Decide(score 12 >= rotate_below 10, below sticky 15) = %+v, want target=a rotate=false", d)
 	}
@@ -410,5 +441,68 @@ func TestDecideSetsNextResetWhenUsable(t *testing.T) {
 	d := Decide(defaultState("a", ""), accounts, now)
 	if d.Exhausted || !d.NextReset.Equal(wantReset) {
 		t.Fatalf("Decide(usable) = %+v, want Exhausted=false NextReset=%v", d, wantReset)
+	}
+}
+
+func TestDecideZeroPolicyDefaultsAndNextResetScope(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	zero, fifty := 0, 50
+	healthy := &domain.Account{
+		ID:     "healthy",
+		Health: domain.HealthOK,
+		Quota: map[string]domain.QuotaGroup{
+			domain.GroupClaude: {
+				Weekly:        &zero,
+				WeeklyReset:   now.Add(4 * time.Hour).Format(time.RFC3339),
+				FiveHour:      &zero,
+				FiveHourReset: now.Add(3 * time.Hour).Format(time.RFC3339),
+				Enabled:       true,
+			},
+			domain.GroupGemini: {
+				Weekly:        &fifty,
+				WeeklyReset:   now.Add(10 * time.Minute).Format(time.RFC3339),
+				FiveHour:      &fifty,
+				FiveHourReset: now.Add(10 * time.Minute).Format(time.RFC3339),
+				Enabled:       true,
+			},
+		},
+	}
+	unhealthy := &domain.Account{
+		ID:     "bad",
+		Health: domain.HealthInvalidToken,
+		Quota: map[string]domain.QuotaGroup{
+			domain.GroupClaude: {
+				Weekly:        &zero,
+				WeeklyReset:   now.Add(13 * time.Minute).Format(time.RFC3339),
+				FiveHour:      &zero,
+				FiveHourReset: now.Add(13 * time.Minute).Format(time.RFC3339),
+				Enabled:       true,
+			},
+		},
+	}
+	disabled := &domain.Account{
+		ID:     "disabled",
+		Health: domain.HealthOK,
+		Quota: map[string]domain.QuotaGroup{
+			domain.GroupClaude: {
+				Weekly:        &zero,
+				WeeklyReset:   now.Add(5 * time.Minute).Format(time.RFC3339),
+				FiveHour:      &zero,
+				FiveHourReset: now.Add(5 * time.Minute).Format(time.RFC3339),
+				Enabled:       false,
+			},
+		},
+	}
+	// A non-nil state with a zero Policy must behave like the default policy.
+	d := Decide(&domain.State{Current: "healthy"}, []*domain.Account{healthy, unhealthy, disabled}, now)
+	wantTarget := domain.DefaultPolicy().TargetGroup
+	if wantTarget != domain.GroupClaude {
+		t.Fatalf("default target group = %q, want Claude group", wantTarget)
+	}
+	if d.TargetID != "healthy" || !d.Exhausted {
+		t.Fatalf("Decide(zero policy) = %+v, want exhausted healthy account", d)
+	}
+	if want := now.Add(3 * time.Hour); !d.NextReset.Equal(want) {
+		t.Fatalf("NextReset = %v, want %v (Gemini, unhealthy, and disabled resets must not leak in)", d.NextReset, want)
 	}
 }

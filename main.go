@@ -99,6 +99,29 @@ func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, time.Now().Format("2006-01-02 15:04:05 ")+format+"\n", args...)
 }
 
+// probeTimeoutFor resolves the probe timeout: an explicit --probe-timeout flag
+// wins, otherwise the persisted policy's probe_timeout_seconds is used.
+func probeTimeoutFor(st *store.Store, fs *flag.FlagSet, flagTimeout time.Duration) time.Duration {
+	explicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "probe-timeout" {
+			explicit = true
+		}
+	})
+	if explicit && flagTimeout > 0 {
+		return flagTimeout
+	}
+	if st != nil {
+		if stt, err := st.LoadState(); err == nil && stt.Policy.ProbeTimeoutSeconds > 0 {
+			return time.Duration(stt.Policy.ProbeTimeoutSeconds) * time.Second
+		}
+	}
+	if flagTimeout > 0 {
+		return flagTimeout
+	}
+	return 15 * time.Second
+}
+
 func probeEnv(home string) []string {
 	env := []string{"HOME=" + home}
 	for _, k := range []string{"PATH", "TMPDIR", "USER", "LANG", "LC_ALL", "TERM"} {
@@ -137,7 +160,7 @@ func cmdServe(args []string) {
 	}
 	d := &daemon.Daemon{
 		Store:      st,
-		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: *timeout},
+		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, fs, *timeout)},
 		ExportPath: exportPathFor(st, *exportDir),
 		Logf:       logf,
 	}
@@ -166,10 +189,11 @@ func cmdExport(args []string) {
 	agyPath := fs.String("agy", "agy", "agy binary")
 	timeout := fs.Duration("probe-timeout", 15*time.Second, "probe timeout")
 	_ = fs.Parse(args)
+	st := store.New(*stateDir)
 	d := &daemon.Daemon{
-		Store:      store.New(*stateDir),
-		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: *timeout},
-		ExportPath: exportPathFor(store.New(*stateDir), *exportDir),
+		Store:      st,
+		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, fs, *timeout)},
+		ExportPath: exportPathFor(st, *exportDir),
 		Logf:       logf,
 	}
 	res, err := d.Tick()
@@ -213,7 +237,7 @@ func cmdAdd(args []string) {
 	}
 
 	st := store.New(*stateDir)
-	runner := &probe.Runner{AgyPath: *agyPath, Timeout: *timeout}
+	runner := &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, fs, *timeout)}
 
 	if *login {
 		probeHome := st.ProbeDir(*name)
@@ -324,6 +348,7 @@ func cmdList(args []string) {
 func cmdProbe(args []string) {
 	fs := flag.NewFlagSet("probe", flag.ExitOnError)
 	stateDir := fs.String("state-dir", "", "state directory")
+	exportDir := fs.String("export-dir", "", "shared export directory")
 	agyPath := fs.String("agy", "agy", "agy binary")
 	timeout := fs.Duration("probe-timeout", 15*time.Second, "probe timeout")
 	_ = fs.Parse(args)
@@ -342,7 +367,13 @@ func cmdProbe(args []string) {
 		accounts, err = st.ListAccounts()
 		fatal(err)
 	}
-	d := &daemon.Daemon{Store: st, Runner: &probe.Runner{AgyPath: *agyPath, Timeout: *timeout}, Logf: logf}
+	exportPath := exportPathFor(st, *exportDir)
+	d := &daemon.Daemon{
+		Store:      st,
+		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, fs, *timeout)},
+		ExportPath: exportPath,
+		Logf:       logf,
+	}
 	now := time.Now()
 	for _, a := range accounts {
 		fatal(d.ProbeAccount(a, stt.Policy.MaxConsecutiveFailures, now))
@@ -352,9 +383,10 @@ func cmdProbe(args []string) {
 		}
 		fmt.Println()
 		if a.ID == stt.Current && a.LastProbeOK {
-			if err := export.Token(st.ExportPath(), a.Token); err == nil {
-				fmt.Printf("  export updated for current account %s\n", a.ID)
+			if err := export.Token(exportPath, a.Token); err != nil {
+				fatal(fmt.Errorf("export token: %w", err))
 			}
+			fmt.Printf("  export updated for current account %s\n", a.ID)
 		}
 	}
 }
@@ -504,6 +536,24 @@ func cmdSetPolicy(args []string) {
 	fatal(err)
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	if visited["poll"] && *poll <= 0 {
+		fatal(errors.New("--poll must be greater than 0"))
+	}
+	if visited["rotate-below"] && (*rotateBelow < 0 || *rotateBelow > 100) {
+		fatal(errors.New("--rotate-below must be between 0 and 100"))
+	}
+	if visited["sticky-above"] && (*stickyAbove < 0 || *stickyAbove > 100) {
+		fatal(errors.New("--sticky-above must be between 0 and 100"))
+	}
+	if visited["margin"] && *margin < 0 {
+		fatal(errors.New("--margin must be 0 or greater"))
+	}
+	if visited["probe-timeout"] && *probeTimeout <= 0 {
+		fatal(errors.New("--probe-timeout must be greater than 0"))
+	}
+	if visited["max-failures"] && *maxFailures <= 0 {
+		fatal(errors.New("--max-failures must be greater than 0"))
+	}
 	if visited["target-group"] {
 		stt.Policy.TargetGroup = *targetGroup
 	}
@@ -532,7 +582,10 @@ func cmdSetPolicy(args []string) {
 
 func loadOrDefaultConfig(configPath, mount string, noKeychain bool, poll int) *client.Config {
 	cfg, err := client.LoadConfig(configPath)
-	if err != nil || cfg == nil {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fatal(fmt.Errorf("load client config %s: %w", configPath, err))
+		}
 		if mount == "" {
 			fatal(fmt.Errorf("no client config at %s; pass --mount: %w", configPath, err))
 		}
@@ -542,11 +595,16 @@ func loadOrDefaultConfig(configPath, mount string, noKeychain bool, poll int) *c
 			LocalToken:  client.DefaultTokenPath(),
 			PollSeconds: 2,
 		}
+	} else if cfg == nil {
+		fatal(fmt.Errorf("client config %s is empty", configPath))
 	}
 	if mount != "" {
 		cfg.Mount = mount
 	}
 	if noKeychain {
+		cfg.NoKeychain = true
+	}
+	if cfg.Mode == client.ModeFile {
 		cfg.NoKeychain = true
 	}
 	if poll > 0 {
@@ -562,7 +620,7 @@ func loadOrDefaultConfig(configPath, mount string, noKeychain bool, poll int) *c
 }
 
 func clientKeychain(cfg *client.Config) client.Keychain {
-	if cfg.NoKeychain {
+	if cfg.NoKeychain || cfg.Mode == client.ModeFile {
 		return nil
 	}
 	return &client.SecurityKeychain{Service: domain.KeychainService, Account: domain.KeychainAccount}
@@ -575,8 +633,8 @@ func cmdClient(args []string) {
 	switch args[0] {
 	case "setup":
 		fs := flag.NewFlagSet("client setup", flag.ExitOnError)
-		mount := fs.String("mount", "", "path to mounted shared directory/token file")
-		link := fs.Bool("link", false, "file mode: symlink local token to the mount")
+		mount := fs.String("mount", "", "path to mounted token file")
+		link := fs.Bool("link", false, "file mode: copy-sync local token without keychain (legacy flag name)")
 		noAgent := fs.Bool("no-agent", false, "do not install the macOS LaunchAgent")
 		noKeychain := fs.Bool("no-keychain", false, "do not touch the macOS keychain")
 		configPath := fs.String("config", "", "client config path")
