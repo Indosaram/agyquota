@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -48,6 +49,13 @@ func newFixture(t *testing.T) *fixture {
 		"  exit 0\n" +
 		"fi\n" +
 		"if [ \"$1\" = \"login\" ] && [ \"$2\" = \"--status\" ]; then\n" +
+		"  if [ -f \"" + fakeDir + "/$id.status_fail\" ]; then\n" +
+		"    exit 1\n" +
+		"  fi\n" +
+		"  if [ -f \"" + fakeDir + "/$id.status\" ]; then\n" +
+		"    cat \"" + fakeDir + "/$id.status\"\n" +
+		"    exit 0\n" +
+		"  fi\n" +
 		"  echo \"Signed in as $id@example.com (Google OAuth).\"\n" +
 		"  exit 0\n" +
 		"fi\n" +
@@ -656,5 +664,177 @@ func TestTickNonTargetResetDoesNotHijackNextTick(t *testing.T) {
 	}
 	if want := f.now.Add(5*time.Hour + 5*time.Second); !res.NextTick.Equal(want) {
 		t.Fatalf("NextTick = %v, want target reset + buffer %v (non-target reset must not schedule)", res.NextTick, want)
+	}
+}
+
+func waitForExportToken(t *testing.T, path string, want []byte, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if got, err := export.Read(path); err == nil && sameToken(got, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			got, err := export.Read(path)
+			t.Fatalf("export at %s did not switch to expected token within %s (last err=%v body=%s)", path, timeout, err, got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestServePicksUpNewAccountWithinPollSeconds(t *testing.T) {
+	f := newFixture(t)
+	f.d.Now = nil
+	realNow := time.Now()
+	f.addAccount("a")
+	f.setUsage("a", 0, 0, realNow.Add(2*time.Hour).Format(time.RFC3339))
+
+	pol := domain.DefaultPolicy()
+	pol.PollSeconds = 1
+	f.saveState(&domain.State{Current: "a", Policy: pol})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var serveErr error
+	go func() {
+		defer close(done)
+		serveErr = f.d.Serve(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	waitForExportToken(t, f.d.ExportPath, tokenFor("a"), 5*time.Second)
+
+	f.setUsage("b", 90, 90, realNow.Add(24*time.Hour).Format(time.RFC3339))
+	unlock, err := f.store.Lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &domain.Account{
+		ID:      "b",
+		Email:   "b@example.com",
+		Token:   tokenFor("b"),
+		AddedAt: time.Now().Format(time.RFC3339),
+		Health:  domain.HealthOK,
+	}
+	saveErr := f.store.SaveAccount(b)
+	unlock()
+	if saveErr != nil {
+		t.Fatal(saveErr)
+	}
+
+	waitForExportToken(t, f.d.ExportPath, tokenFor("b"), 5*time.Second)
+
+	cancel()
+	select {
+	case <-done:
+		if serveErr != nil {
+			t.Fatalf("Serve returned error after cancel: %v", serveErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not exit promptly after context cancel")
+	}
+}
+
+func TestProbeAccountPreservesStorageMismatchWhenEmailUnavailable(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.setUsage("a", 60, 60, f.now.Add(24*time.Hour).Format(time.RFC3339))
+	statusPath := filepath.Join(f.fakeDir, "a.status")
+	statusFailPath := filepath.Join(f.fakeDir, "a.status_fail")
+	if err := os.WriteFile(statusPath, []byte("Signed in as wrong@example.com (Google OAuth).\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := f.store.LoadAccount("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.ProbeAccount(a, 3, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if a.Health != domain.HealthStorageMismatch || a.LastProbeOK || !strings.Contains(a.LastError, "wrong@example.com") {
+		t.Fatalf("after mismatch: health=%s probe_ok=%v last_error=%q", a.Health, a.LastProbeOK, a.LastError)
+	}
+	mismatchErr := a.LastError
+
+	if err := os.Remove(statusPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusFailPath, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.setUsage("a", 45, 45, f.now.Add(24*time.Hour).Format(time.RFC3339))
+	if err := f.d.ProbeAccount(a, 3, f.now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := f.store.LoadAccount("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Health != domain.HealthStorageMismatch || reloaded.LastProbeOK || reloaded.LastError != mismatchErr {
+		t.Fatalf("after empty email probe: health=%s probe_ok=%v last_error=%q, want preserved %q",
+			reloaded.Health, reloaded.LastProbeOK, reloaded.LastError, mismatchErr)
+	}
+	q := reloaded.Quota[domain.GroupClaude]
+	if q.Weekly == nil || *q.Weekly != 45 {
+		t.Fatalf("expected quota update during usage-only probe, got %+v", q)
+	}
+
+	if err := os.Remove(statusFailPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.ProbeAccount(reloaded, 3, f.now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Health != domain.HealthOK || !reloaded.LastProbeOK || reloaded.LastError != "" {
+		t.Fatalf("after matching email probe: health=%s probe_ok=%v last_error=%q, want ok",
+			reloaded.Health, reloaded.LastProbeOK, reloaded.LastError)
+	}
+}
+
+func TestProbeAccountAdoptsValidAndIgnoresInvalidToken(t *testing.T) {
+	f := newFixture(t)
+	f.addAccount("a")
+	f.setUsage("a", 60, 60, f.now.Add(24*time.Hour).Format(time.RFC3339))
+	a, err := f.store.LoadAccount("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refreshed := json.RawMessage(strings.Replace(string(tokenFor("a")), "access-a", "access-a-new", 1))
+	rewritePath := filepath.Join(f.fakeDir, "a.rewrite")
+	if err := os.WriteFile(rewritePath, refreshed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.ProbeAccount(a, 3, f.now); err != nil {
+		t.Fatal(err)
+	}
+	if !sameToken(a.Token, refreshed) {
+		t.Fatalf("expected valid rewritten token to be adopted, got %s", a.Token)
+	}
+
+	badToken := []byte(`{"token":{"access_token":"missing-refresh"}}`)
+	if err := os.WriteFile(rewritePath, badToken, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.ProbeAccount(a, 3, f.now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if !sameToken(a.Token, refreshed) {
+		t.Fatalf("invalid rewritten token must not be adopted, got %s", a.Token)
+	}
+
+	auditData, err := os.ReadFile(f.store.AuditPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(auditData), `"event":"token_adopted"`); got != 1 {
+		t.Fatalf("token_adopted audit count = %d, want 1; audit=%s", got, auditData)
 	}
 }

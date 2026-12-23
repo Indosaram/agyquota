@@ -109,8 +109,10 @@ func (r *Runner) Probe(probeHome string, tokenJSON []byte) (Result, error) {
 	}
 
 	if after, err := os.ReadFile(tokenPath); err == nil && !bytes.Equal(after, tokenJSON) {
-		res.TokenJSON = after
-		res.Adopted = true
+		if domain.ValidateToken(after) == nil {
+			res.TokenJSON = after
+			res.Adopted = true
+		}
 	}
 	return res, nil
 }

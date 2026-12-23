@@ -237,14 +237,33 @@ func earliestFutureReset(accounts []*domain.Account, targetGroup string, now tim
 		if !ok || !q.Enabled {
 			continue
 		}
-		for _, raw := range []string{q.WeeklyReset, q.FiveHourReset} {
+		var resets []string
+		if q.Weekly != nil && *q.Weekly == 0 {
+			resets = append(resets, q.WeeklyReset)
+		}
+		if q.FiveHour != nil && *q.FiveHour == 0 {
+			resets = append(resets, q.FiveHourReset)
+		}
+		if len(resets) == 0 {
+			continue
+		}
+		var ready time.Time
+		valid := true
+		for _, raw := range resets {
 			t := parseReset(raw)
-			if t.IsZero() || !t.After(now) {
-				continue
+			if t.IsZero() {
+				valid = false
+				break
 			}
-			if earliest.IsZero() || t.Before(earliest) {
-				earliest = t
+			if ready.IsZero() || t.After(ready) {
+				ready = t
 			}
+		}
+		if !valid || !ready.After(now) {
+			continue
+		}
+		if earliest.IsZero() || ready.Before(earliest) {
+			earliest = ready
 		}
 	}
 	return earliest

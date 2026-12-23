@@ -5,6 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -124,21 +127,92 @@ exit 1
 	}
 }
 
+func TestProbeIgnoresInvalidRewrittenToken(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{name: "malformed json", payload: `{not json`},
+		{name: "missing refresh_token", payload: `{"token":{"access_token":"new-a"}}`},
+		{name: "missing access_token", payload: `{"token":{"refresh_token":"new-r"}}`},
+		{name: "empty file", payload: ``},
+	}
+	oldToken := []byte(`{"token":{"access_token":"old-a","refresh_token":"old-r"}}`)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payloadFile := filepath.Join(t.TempDir(), "bad-token")
+			if err := os.WriteFile(payloadFile, []byte(tc.payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := `
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  cp "` + payloadFile + `" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+  printf '{"status":"SUCCESS","response":"Claude and GPT models\\tWeekly Limit Remaining\\t90%%\\t2026-12-28T02:20:03Z\\n"}\n'
+  exit 0
+fi
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+  exit 1
+fi
+exit 1
+`
+			r := &Runner{AgyPath: writeFakeAgy(t, script), Timeout: 2 * time.Second}
+			res, err := r.Probe(t.TempDir(), oldToken)
+			if err != nil {
+				t.Fatalf("Probe unexpected error: %v", err)
+			}
+			if res.Adopted {
+				t.Fatalf("Adopted = true for %s, want false", tc.name)
+			}
+			if !bytes.Equal(res.TokenJSON, oldToken) {
+				t.Fatalf("TokenJSON = %q, want original %q", res.TokenJSON, oldToken)
+			}
+		})
+	}
+}
+
 func TestProbeTimeoutReturnsUnreachable(t *testing.T) {
 	script := `
-sleep 2
-exit 0
+sleep 30 &
+printf '%d\n' "$!" > "$HOME/grandchild.pid.tmp"
+mv "$HOME/grandchild.pid.tmp" "$HOME/grandchild.pid"
+wait
 `
 	agyPath := writeFakeAgy(t, script)
-	r := &Runner{AgyPath: agyPath, Timeout: 200 * time.Millisecond}
+	probeHome := t.TempDir()
+	r := &Runner{AgyPath: agyPath, Timeout: 500 * time.Millisecond}
 
 	start := time.Now()
-	_, err := r.Probe(t.TempDir(), []byte(`{"token":{"access_token":"a","refresh_token":"r"}}`))
+	_, err := r.Probe(probeHome, []byte(`{"token":{"access_token":"a","refresh_token":"r"}}`))
 	elapsed := time.Since(start)
 	if !errors.Is(err, ErrUnreachable) {
 		t.Fatalf("err = %v, want errors.Is ErrUnreachable", err)
 	}
-	if elapsed > 1500*time.Millisecond {
+	if elapsed > 2*time.Second {
 		t.Errorf("timeout took too long: %s", elapsed)
+	}
+
+	pidBytes, err := os.ReadFile(filepath.Join(probeHome, "grandchild.pid"))
+	if err != nil {
+		t.Fatalf("read grandchild pidfile: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid grandchild pid %q: %v", string(pidBytes), err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("grandchild pid %d still alive after timeout (kill(0) err=%v)", pid, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

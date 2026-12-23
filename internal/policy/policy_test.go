@@ -434,13 +434,97 @@ func TestDecideAllExhaustedKeepsCurrentAndComputesNextReset(t *testing.T) {
 func TestDecideSetsNextResetWhenUsable(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	soon := "2026-12-22T15:00:00Z"
-	wantReset, _ := time.Parse(time.RFC3339, soon)
 	accounts := []*domain.Account{
 		makeAccount("a", domain.HealthOK, intPtr(50), intPtr(50), true, "2026-12-28T00:00:00Z", soon),
 	}
 	d := Decide(defaultState("a", ""), accounts, now)
-	if d.Exhausted || !d.NextReset.Equal(wantReset) {
-		t.Fatalf("Decide(usable) = %+v, want Exhausted=false NextReset=%v", d, wantReset)
+	if d.Exhausted || !d.NextReset.IsZero() {
+		t.Fatalf("Decide(usable non-zero-only) = %+v, want Exhausted=false NextReset=zero", d)
+	}
+}
+
+func TestEarliestFutureReset(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	h1 := now.Add(1 * time.Hour).Format(time.RFC3339)
+	h2 := now.Add(2 * time.Hour).Format(time.RFC3339)
+	h4 := now.Add(4 * time.Hour).Format(time.RFC3339)
+	h5 := now.Add(5 * time.Hour).Format(time.RFC3339)
+	past := now.Add(-1 * time.Hour).Format(time.RFC3339)
+
+	tests := []struct {
+		name     string
+		accounts []*domain.Account
+		want     time.Time
+	}{
+		{
+			name: "weekly zero +5h and fivehour 50 +1h returns +5h",
+			accounts: []*domain.Account{
+				makeAccount("a", domain.HealthOK, intPtr(0), intPtr(50), true, h5, h1),
+			},
+			want: now.Add(5 * time.Hour),
+		},
+		{
+			name: "weekly zero +5h and fivehour zero +1h returns +5h",
+			accounts: []*domain.Account{
+				makeAccount("a", domain.HealthOK, intPtr(0), intPtr(0), true, h5, h1),
+			},
+			want: now.Add(5 * time.Hour),
+		},
+		{
+			name: "multiple accounts returns earliest readiness",
+			accounts: []*domain.Account{
+				makeAccount("a", domain.HealthOK, intPtr(0), intPtr(0), true, h5, h1),
+				makeAccount("b", domain.HealthOK, intPtr(50), intPtr(0), true, h1, h2),
+				makeAccount("c", domain.HealthOK, intPtr(0), intPtr(50), true, h4, h1),
+			},
+			want: now.Add(2 * time.Hour),
+		},
+		{
+			name: "non-zero-only returns zero",
+			accounts: []*domain.Account{
+				makeAccount("a", domain.HealthOK, intPtr(50), intPtr(50), true, h5, h1),
+				makeAccount("b", domain.HealthOK, intPtr(10), intPtr(20), true, h2, h4),
+			},
+			want: time.Time{},
+		},
+		{
+			name: "zero limit missing reset skips account",
+			accounts: []*domain.Account{
+				makeAccount("a", domain.HealthOK, intPtr(0), intPtr(0), true, "", h1),
+				makeAccount("b", domain.HealthOK, intPtr(0), intPtr(50), true, h4, h1),
+			},
+			want: now.Add(4 * time.Hour),
+		},
+		{
+			name: "zero limit unparseable reset skips account",
+			accounts: []*domain.Account{
+				makeAccount("a", domain.HealthOK, intPtr(0), intPtr(50), true, "bad-time", h1),
+			},
+			want: time.Time{},
+		},
+		{
+			name: "mixed past and future zero limits uses future reset",
+			accounts: []*domain.Account{
+				makeAccount("a", domain.HealthOK, intPtr(0), intPtr(0), true, h5, past),
+			},
+			want: now.Add(5 * time.Hour),
+		},
+		{
+			name: "all zero limits in the past returns zero",
+			accounts: []*domain.Account{
+				makeAccount("a", domain.HealthOK, intPtr(0), intPtr(0), true, past, past),
+			},
+			want: time.Time{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := earliestFutureReset(tc.accounts, domain.GroupClaude, now)
+			if !got.Equal(tc.want) {
+				t.Fatalf("earliestFutureReset() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -502,7 +586,7 @@ func TestDecideZeroPolicyDefaultsAndNextResetScope(t *testing.T) {
 	if d.TargetID != "healthy" || !d.Exhausted {
 		t.Fatalf("Decide(zero policy) = %+v, want exhausted healthy account", d)
 	}
-	if want := now.Add(3 * time.Hour); !d.NextReset.Equal(want) {
-		t.Fatalf("NextReset = %v, want %v (Gemini, unhealthy, and disabled resets must not leak in)", d.NextReset, want)
+	if want := now.Add(4 * time.Hour); !d.NextReset.Equal(want) {
+		t.Fatalf("NextReset = %v, want %v (max zero-limit reset; Gemini, unhealthy, and disabled resets must not leak in)", d.NextReset, want)
 	}
 }

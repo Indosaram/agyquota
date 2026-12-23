@@ -121,6 +121,7 @@ func (d *Daemon) ProbeAccount(a *domain.Account, maxFailures int, now time.Time)
 	prevHealth := a.Health
 	prevFailures := a.ConsecutiveFailures
 	prevEmail := a.Email
+	prevLastError := a.LastError
 	r, perr := d.Runner.Probe(d.Store.ProbeDir(a.ID), a.Token)
 	a.LastProbeAt = now.UTC().Format(time.RFC3339)
 	if perr == nil {
@@ -142,6 +143,10 @@ func (d *Daemon) ProbeAccount(a *domain.Account, maxFailures int, now time.Time)
 				a.LastProbeOK = false
 				a.LastError = fmt.Sprintf("probe email %s does not match stored %s", r.Email, a.Email)
 			}
+		} else if prevHealth == domain.HealthStorageMismatch {
+			a.Health = domain.HealthStorageMismatch
+			a.LastProbeOK = false
+			a.LastError = prevLastError
 		}
 	} else {
 		a.LastProbeOK = false
@@ -267,11 +272,18 @@ func (d *Daemon) Tick() (TickResult, error) {
 	return res, nil
 }
 
-// Serve runs Tick forever, sleeping until NextTick or ctx cancellation.
+// Serve runs Tick forever, sleeping until NextTick or the current poll_seconds
+// (whichever is earlier), or ctx cancellation.
 func (d *Daemon) Serve(ctx context.Context) error {
 	for {
 		res, err := d.Tick()
-		wait := 30 * time.Second
+		pollWait := 30 * time.Second
+		if d.Store != nil {
+			if st, lerr := d.Store.LoadState(); lerr == nil && st.Policy.PollSeconds > 0 {
+				pollWait = time.Duration(st.Policy.PollSeconds) * time.Second
+			}
+		}
+		wait := pollWait
 		if err != nil {
 			d.logf("tick error: %v", err)
 		} else {
@@ -284,11 +296,8 @@ func (d *Daemon) Serve(ctx context.Context) error {
 				d.logf("tick error: %s", e)
 			}
 			if !res.NextTick.IsZero() {
-				wait = time.Until(res.NextTick)
-			} else if d.Store != nil {
-				st, lerr := d.Store.LoadState()
-				if lerr == nil && st.Policy.PollSeconds > 0 {
-					wait = time.Duration(st.Policy.PollSeconds) * time.Second
+				if until := time.Until(res.NextTick); until < wait {
+					wait = until
 				}
 			}
 		}

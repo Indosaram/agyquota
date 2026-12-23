@@ -94,7 +94,8 @@ func (s *Store) AuditPath() string {
 	return filepath.Join(s.Dir, "audit.jsonl")
 }
 
-func validateAccountID(id string) error {
+// ValidateAccountID checks that id is safe to use as an account filename stem.
+func ValidateAccountID(id string) error {
 	if !validAccountIDRe.MatchString(id) {
 		return fmt.Errorf("invalid account id %q", id)
 	}
@@ -103,7 +104,7 @@ func validateAccountID(id string) error {
 
 // LoadAccount reads and unmarshals accounts/<id>.json. Missing files return the os error.
 func (s *Store) LoadAccount(id string) (*domain.Account, error) {
-	if err := validateAccountID(id); err != nil {
+	if err := ValidateAccountID(id); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(s.AccountPath(id))
@@ -122,7 +123,7 @@ func (s *Store) SaveAccount(a *domain.Account) error {
 	if a == nil {
 		return errors.New("account is nil")
 	}
-	if err := validateAccountID(a.ID); err != nil {
+	if err := ValidateAccountID(a.ID); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(a, "", "  ")
@@ -135,7 +136,7 @@ func (s *Store) SaveAccount(a *domain.Account) error {
 
 // DeleteAccount is a no-op when accounts/<id>.json does not exist.
 func (s *Store) DeleteAccount(id string) error {
-	if err := validateAccountID(id); err != nil {
+	if err := ValidateAccountID(id); err != nil {
 		return err
 	}
 	err := os.Remove(s.AccountPath(id))
@@ -145,8 +146,10 @@ func (s *Store) DeleteAccount(id string) error {
 	return err
 }
 
-// ListAccounts returns all accounts/*.json sorted by ID.
+// ListAccounts returns all valid accounts/*.json sorted by ID.
 // A missing accounts directory returns an empty slice and nil error.
+// Unreadable or malformed JSON account files are skipped so a single corrupt
+// file cannot abort listing or probing the remaining accounts.
 func (s *Store) ListAccounts() ([]*domain.Account, error) {
 	entries, err := os.ReadDir(s.AccountsDir())
 	if err != nil {
@@ -163,11 +166,11 @@ func (s *Store) ListAccounts() ([]*domain.Account, error) {
 		path := filepath.Join(s.AccountsDir(), entry.Name())
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil, err
+			continue
 		}
 		var acct domain.Account
 		if err := json.Unmarshal(data, &acct); err != nil {
-			return nil, fmt.Errorf("unmarshal %s: %w", path, err)
+			continue
 		}
 		accounts = append(accounts, &acct)
 	}
@@ -221,7 +224,7 @@ func (s *Store) LoadState() (*domain.State, error) {
 		if !has("margin") || st.Policy.Margin < 0 {
 			st.Policy.Margin = def.Margin
 		}
-		if !has("target_group") || st.Policy.TargetGroup == "" {
+		if !has("target_group") || (st.Policy.TargetGroup != domain.GroupGemini && st.Policy.TargetGroup != domain.GroupClaude) {
 			st.Policy.TargetGroup = def.TargetGroup
 		}
 		if !has("probe_timeout_seconds") || st.Policy.ProbeTimeoutSeconds <= 0 {

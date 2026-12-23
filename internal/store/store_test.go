@@ -102,7 +102,15 @@ func TestAccountCRUDAndList(t *testing.T) {
 
 func TestInvalidAccountID(t *testing.T) {
 	s := New(t.TempDir())
+	for _, id := range []string{"acct-01", "a_b.c"} {
+		if err := ValidateAccountID(id); err != nil {
+			t.Errorf("ValidateAccountID(%q) unexpected error: %v", id, err)
+		}
+	}
 	for _, id := range []string{"", "../escape", ".hidden", "-dash", "bad/id", "has space"} {
+		if err := ValidateAccountID(id); err == nil {
+			t.Errorf("ValidateAccountID(%q) expected error, got nil", id)
+		}
 		if err := s.SaveAccount(&domain.Account{ID: id}); err == nil {
 			t.Errorf("SaveAccount(%q) expected error, got nil", id)
 		}
@@ -112,6 +120,32 @@ func TestInvalidAccountID(t *testing.T) {
 		if err := s.DeleteAccount(id); err == nil {
 			t.Errorf("DeleteAccount(%q) expected error, got nil", id)
 		}
+	}
+}
+
+func TestListAccountsSkipsCorruptAndUnreadableFiles(t *testing.T) {
+	s := New(t.TempDir())
+	a1 := &domain.Account{ID: "acct-01", Email: "a@example.com", Token: json.RawMessage(`{"token":{"access_token":"a1","refresh_token":"r1"}}`)}
+	a3 := &domain.Account{ID: "acct-03", Email: "c@example.com", Token: json.RawMessage(`{"token":{"access_token":"a3","refresh_token":"r3"}}`)}
+	if err := s.SaveAccount(a3); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveAccount(a1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.AccountsDir(), "broken.json"), []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(s.AccountsDir(), "missing-target"), filepath.Join(s.AccountsDir(), "dangling.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := s.ListAccounts()
+	if err != nil {
+		t.Fatalf("ListAccounts with corrupt and unreadable files failed: %v", err)
+	}
+	if len(list) != 2 || list[0].ID != "acct-01" || list[1].ID != "acct-03" {
+		t.Fatalf("unexpected ListAccounts result: %#v", list)
 	}
 }
 
@@ -257,6 +291,26 @@ func TestStatePresenceBasedPolicyDefaults(t *testing.T) {
 			name: "out-of-range percentages fall back to defaults",
 			raw:  `{"policy":{"rotate_below":150,"sticky_above":200}}`,
 			want: def,
+		},
+		{
+			name: "invalid target_group falls back to default",
+			raw:  `{"policy":{"target_group":"bogus","margin":5}}`,
+			want: func() domain.Policy { p := def; p.Margin = 5; return p }(),
+		},
+		{
+			name: "empty target_group falls back to default",
+			raw:  `{"policy":{"target_group":""}}`,
+			want: def,
+		},
+		{
+			name: "alias target_group falls back to default",
+			raw:  `{"policy":{"target_group":"gemini"}}`,
+			want: def,
+		},
+		{
+			name: "explicit Claude target_group is honored",
+			raw:  `{"policy":{"target_group":"Claude and GPT models"}}`,
+			want: func() domain.Policy { p := def; p.TargetGroup = domain.GroupClaude; return p }(),
 		},
 	}
 	for _, tc := range cases {

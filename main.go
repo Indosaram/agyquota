@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"agyquota/internal/atomicfile"
 	"agyquota/internal/client"
 	"agyquota/internal/daemon"
 	"agyquota/internal/domain"
@@ -29,7 +30,7 @@ const version = "0.1.0"
 
 func main() {
 	if len(os.Args) < 2 {
-		usageExit()
+		usageExit(2)
 	}
 	switch os.Args[1] {
 	case "serve":
@@ -57,15 +58,19 @@ func main() {
 	case "version", "--version", "-v":
 		fmt.Println("agyquota " + version)
 	case "help", "--help", "-h":
-		usageExit()
+		usageExit(0)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
-		usageExit()
+		usageExit(2)
 	}
 }
 
-func usageExit() {
-	fmt.Fprintln(os.Stderr, `usage: agyquota <command> [flags]
+func usageExit(code int) {
+	out := os.Stderr
+	if code == 0 {
+		out = os.Stdout
+	}
+	fmt.Fprintln(out, `usage: agyquota <command> [flags]
 commands:
   serve       run the rotation daemon (--once for one tick)
   export      run one tick without serving
@@ -78,7 +83,7 @@ commands:
   set-policy  update rotation policy
   client      setup | sync | check
   version`)
-	os.Exit(2)
+	os.Exit(code)
 }
 
 func fatal(err error) {
@@ -99,16 +104,178 @@ func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, time.Now().Format("2006-01-02 15:04:05 ")+format+"\n", args...)
 }
 
+type boolFlag interface {
+	IsBoolFlag() bool
+}
+
+// parseFlagsInterspersed parses args while allowing flags after positional
+// arguments. It supports -flag, --flag, -flag=value, --flag=value, bool flags,
+// and "--" to terminate flag parsing.
+func parseFlagsInterspersed(fs *flag.FlagSet, args []string) error {
+	var flagArgs, posArgs []string
+	missingArg := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			posArgs = append(posArgs, arg)
+			continue
+		}
+		dashes := 1
+		if arg[1] == '-' {
+			dashes = 2
+		}
+		name, _, hasEq := strings.Cut(arg[dashes:], "=")
+		flagArgs = append(flagArgs, arg)
+		if hasEq {
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			flagArgs = append(flagArgs, args[i+1])
+			i++
+		} else {
+			// Avoid inserting "--" right after a flag awaiting a value, which
+			// would cause flag.FlagSet.Parse to consume "--" as the value.
+			missingArg = true
+		}
+	}
+	reordered := flagArgs
+	if !missingArg && len(posArgs) > 0 {
+		reordered = make([]string, 0, len(flagArgs)+1+len(posArgs))
+		reordered = append(reordered, flagArgs...)
+		reordered = append(reordered, "--")
+		reordered = append(reordered, posArgs...)
+	}
+	return fs.Parse(reordered)
+}
+
+func visitedFlags(fs *flag.FlagSet) map[string]bool {
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	return visited
+}
+
+func validateTargetGroup(group string) error {
+	switch group {
+	case domain.GroupGemini, domain.GroupClaude:
+		return nil
+	default:
+		return fmt.Errorf("invalid --target-group %q (want %q or %q)", group, domain.GroupGemini, domain.GroupClaude)
+	}
+}
+
+func validatePoll(poll int) error {
+	if poll <= 0 {
+		return errors.New("--poll must be greater than 0")
+	}
+	return nil
+}
+
+// validateProbeTimeout enforces a 1s minimum so durations can be persisted as
+// positive whole seconds in Policy.ProbeTimeoutSeconds.
+func validateProbeTimeout(d time.Duration) error {
+	if d < time.Second {
+		return fmt.Errorf("--probe-timeout must be at least 1s (got %s)", d)
+	}
+	return nil
+}
+
+func validatePolicyFlags(visited map[string]bool, targetGroup string, poll int) error {
+	if visited["target-group"] {
+		if err := validateTargetGroup(targetGroup); err != nil {
+			return err
+		}
+	}
+	if visited["poll"] {
+		if err := validatePoll(poll); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func applyPolicyOverrides(st *store.Store, visited map[string]bool, targetGroup string, poll int) error {
+	if !visited["target-group"] && !visited["poll"] {
+		return nil
+	}
+	unlock, err := st.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	stt, err := st.LoadState()
+	if err != nil {
+		return err
+	}
+	if visited["target-group"] {
+		stt.Policy.TargetGroup = targetGroup
+	}
+	if visited["poll"] {
+		stt.Policy.PollSeconds = poll
+	}
+	return st.SaveState(stt)
+}
+
+type fileSnapshot struct {
+	existed bool
+	data    []byte
+	perm    os.FileMode
+}
+
+func snapshotFile(path string) (fileSnapshot, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fileSnapshot{}, nil
+		}
+		return fileSnapshot{}, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fileSnapshot{}, err
+	}
+	return fileSnapshot{existed: true, data: data, perm: fi.Mode().Perm()}, nil
+}
+
+func restoreFile(path string, snap fileSnapshot) error {
+	if !snap.existed {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	perm := snap.perm
+	if perm == 0 {
+		perm = 0o600
+	}
+	return atomicfile.WriteFile(path, snap.data, perm)
+}
+
+func appendAuditWarn(st *store.Store, entry map[string]any) {
+	if err := st.AppendAudit(entry); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: audit append failed: %v\n", err)
+	}
+}
+
 // probeTimeoutFor resolves the probe timeout: an explicit --probe-timeout flag
 // wins, otherwise the persisted policy's probe_timeout_seconds is used.
-func probeTimeoutFor(st *store.Store, fs *flag.FlagSet, flagTimeout time.Duration) time.Duration {
-	explicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "probe-timeout" {
-			explicit = true
+func probeTimeoutFor(st *store.Store, visited map[string]bool, flagTimeout time.Duration) time.Duration {
+	if visited["probe-timeout"] {
+		if flagTimeout <= 0 {
+			fatal(errors.New("--probe-timeout must be greater than 0"))
 		}
-	})
-	if explicit && flagTimeout > 0 {
 		return flagTimeout
 	}
 	if st != nil {
@@ -120,6 +287,56 @@ func probeTimeoutFor(st *store.Store, fs *flag.FlagSet, flagTimeout time.Duratio
 		return flagTimeout
 	}
 	return 15 * time.Second
+}
+
+type tickFlags struct {
+	stateDir    *string
+	exportDir   *string
+	agyPath     *string
+	timeout     *time.Duration
+	targetGroup *string
+	poll        *int
+}
+
+func registerTickFlags(fs *flag.FlagSet) tickFlags {
+	return tickFlags{
+		stateDir:    fs.String("state-dir", "", "state directory"),
+		exportDir:   fs.String("export-dir", "", "shared export directory"),
+		agyPath:     fs.String("agy", "agy", "agy binary"),
+		timeout:     fs.Duration("probe-timeout", 15*time.Second, "probe timeout"),
+		targetGroup: fs.String("target-group", "", "target quota group"),
+		poll:        fs.Int("poll", 0, "poll interval in seconds"),
+	}
+}
+
+func buildTickDaemon(fs *flag.FlagSet, tf tickFlags) *daemon.Daemon {
+	visited := visitedFlags(fs)
+	fatal(validatePolicyFlags(visited, *tf.targetGroup, *tf.poll))
+	st := store.New(*tf.stateDir)
+	timeout := probeTimeoutFor(st, visited, *tf.timeout)
+	fatal(applyPolicyOverrides(st, visited, *tf.targetGroup, *tf.poll))
+	return &daemon.Daemon{
+		Store:      st,
+		Runner:     &probe.Runner{AgyPath: *tf.agyPath, Timeout: timeout},
+		ExportPath: exportPathFor(st, *tf.exportDir),
+		Logf:       logf,
+	}
+}
+
+func runTickOnce(d *daemon.Daemon) {
+	res, err := d.Tick()
+	fatal(err)
+	fmt.Printf("probed=%d skipped=%d exported=%v current=%s next=%s\n",
+		res.Probed, res.Skipped, res.Exported, res.Decision.TargetID, res.NextTick.Format(time.RFC3339))
+	if res.Rotation != nil {
+		fmt.Printf("rotation: %s -> %s (%s)\n", res.Rotation.From, res.Rotation.To, res.Rotation.Reason)
+	}
+	for _, e := range res.Errors {
+		fmt.Fprintln(os.Stderr, "warning:", e)
+	}
+	if len(res.Errors) > 0 {
+		os.Exit(1)
+	}
 }
 
 func probeEnv(home string) []string {
@@ -134,47 +351,13 @@ func probeEnv(home string) []string {
 
 func cmdServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	stateDir := fs.String("state-dir", "", "state directory")
-	exportDir := fs.String("export-dir", "", "shared export directory")
-	agyPath := fs.String("agy", "agy", "agy binary")
-	timeout := fs.Duration("probe-timeout", 15*time.Second, "probe timeout")
+	tf := registerTickFlags(fs)
 	once := fs.Bool("once", false, "run one tick and exit")
-	targetGroup := fs.String("target-group", "", "target quota group")
-	poll := fs.Int("poll", 0, "poll interval in seconds")
 	_ = fs.Parse(args)
 
-	st := store.New(*stateDir)
-	if *targetGroup != "" || *poll > 0 {
-		unlock, err := st.Lock()
-		fatal(err)
-		stt, err := st.LoadState()
-		fatal(err)
-		if *targetGroup != "" {
-			stt.Policy.TargetGroup = *targetGroup
-		}
-		if *poll > 0 {
-			stt.Policy.PollSeconds = *poll
-		}
-		fatal(st.SaveState(stt))
-		unlock()
-	}
-	d := &daemon.Daemon{
-		Store:      st,
-		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, fs, *timeout)},
-		ExportPath: exportPathFor(st, *exportDir),
-		Logf:       logf,
-	}
+	d := buildTickDaemon(fs, tf)
 	if *once {
-		res, err := d.Tick()
-		fatal(err)
-		fmt.Printf("probed=%d skipped=%d exported=%v current=%s next=%s\n",
-			res.Probed, res.Skipped, res.Exported, res.Decision.TargetID, res.NextTick.Format(time.RFC3339))
-		if res.Rotation != nil {
-			fmt.Printf("rotation: %s -> %s (%s)\n", res.Rotation.From, res.Rotation.To, res.Rotation.Reason)
-		}
-		for _, e := range res.Errors {
-			fmt.Fprintln(os.Stderr, "warning:", e)
-		}
+		runTickOnce(d)
 		return
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -184,28 +367,10 @@ func cmdServe(args []string) {
 
 func cmdExport(args []string) {
 	fs := flag.NewFlagSet("export", flag.ExitOnError)
-	stateDir := fs.String("state-dir", "", "state directory")
-	exportDir := fs.String("export-dir", "", "shared export directory")
-	agyPath := fs.String("agy", "agy", "agy binary")
-	timeout := fs.Duration("probe-timeout", 15*time.Second, "probe timeout")
+	tf := registerTickFlags(fs)
 	_ = fs.Parse(args)
-	st := store.New(*stateDir)
-	d := &daemon.Daemon{
-		Store:      st,
-		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, fs, *timeout)},
-		ExportPath: exportPathFor(st, *exportDir),
-		Logf:       logf,
-	}
-	res, err := d.Tick()
-	fatal(err)
-	fmt.Printf("probed=%d skipped=%d exported=%v current=%s next=%s\n",
-		res.Probed, res.Skipped, res.Exported, res.Decision.TargetID, res.NextTick.Format(time.RFC3339))
-	if res.Rotation != nil {
-		fmt.Printf("rotation: %s -> %s (%s)\n", res.Rotation.From, res.Rotation.To, res.Rotation.Reason)
-	}
-	for _, e := range res.Errors {
-		fmt.Fprintln(os.Stderr, "warning:", e)
-	}
+	d := buildTickDaemon(fs, tf)
+	runTickOnce(d)
 }
 
 func cmdAdd(args []string) {
@@ -222,6 +387,7 @@ func cmdAdd(args []string) {
 	if *name == "" {
 		fatal(errors.New("--name is required"))
 	}
+	fatal(store.ValidateAccountID(*name))
 	sources := 0
 	if *from != "" {
 		sources++
@@ -237,7 +403,10 @@ func cmdAdd(args []string) {
 	}
 
 	st := store.New(*stateDir)
-	runner := &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, fs, *timeout)}
+	runner := &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, visitedFlags(fs), *timeout)}
+	if _, err := st.LoadAccount(*name); err == nil {
+		fatal(fmt.Errorf("account %q already exists", *name))
+	}
 
 	if *login {
 		probeHome := st.ProbeDir(*name)
@@ -351,8 +520,9 @@ func cmdProbe(args []string) {
 	exportDir := fs.String("export-dir", "", "shared export directory")
 	agyPath := fs.String("agy", "agy", "agy binary")
 	timeout := fs.Duration("probe-timeout", 15*time.Second, "probe timeout")
-	_ = fs.Parse(args)
+	_ = parseFlagsInterspersed(fs, args)
 	st := store.New(*stateDir)
+	runnerTimeout := probeTimeoutFor(st, visitedFlags(fs), *timeout)
 	unlock, err := st.Lock()
 	fatal(err)
 	defer unlock()
@@ -370,7 +540,7 @@ func cmdProbe(args []string) {
 	exportPath := exportPathFor(st, *exportDir)
 	d := &daemon.Daemon{
 		Store:      st,
-		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: probeTimeoutFor(st, fs, *timeout)},
+		Runner:     &probe.Runner{AgyPath: *agyPath, Timeout: runnerTimeout},
 		ExportPath: exportPath,
 		Logf:       logf,
 	}
@@ -395,7 +565,7 @@ func cmdUse(args []string) {
 	fs := flag.NewFlagSet("use", flag.ExitOnError)
 	stateDir := fs.String("state-dir", "", "state directory")
 	exportDir := fs.String("export-dir", "", "shared export directory")
-	_ = fs.Parse(args)
+	_ = parseFlagsInterspersed(fs, args)
 	if fs.NArg() != 1 {
 		fatal(errors.New("usage: agyquota use <account-id>"))
 	}
@@ -407,19 +577,28 @@ func cmdUse(args []string) {
 	fatal(err)
 	a, err := st.LoadAccount(fs.Arg(0))
 	fatal(err)
-	now := time.Now()
+	exportPath := exportPathFor(st, *exportDir)
+	now := time.Now().UTC().Format(time.RFC3339)
 	prev := stt.Current
 	stt.Pin = a.ID
-	if err := export.Token(exportPathFor(st, *exportDir), a.Token); err != nil {
+	rotated := prev != a.ID
+	if rotated {
+		stt.Current = a.ID
+		stt.LastRotation = &domain.LastRotation{At: now, From: prev, To: a.ID, Reason: "manual pin"}
+	}
+	prevExport, err := snapshotFile(exportPath)
+	fatal(err)
+	fatal(export.Token(exportPath, a.Token))
+	if err := st.SaveState(stt); err != nil {
+		if rerr := restoreFile(exportPath, prevExport); rerr != nil {
+			fmt.Fprintf(os.Stderr, "warning: restore export %s failed: %v\n", exportPath, rerr)
+		}
 		fatal(err)
 	}
-	if prev != a.ID {
-		stt.Current = a.ID
-		stt.LastRotation = &domain.LastRotation{At: now.UTC().Format(time.RFC3339), From: prev, To: a.ID, Reason: "manual pin"}
-		fatal(st.AppendAudit(map[string]any{"at": stt.LastRotation.At, "event": "rotate", "from": prev, "to": a.ID, "reason": "manual pin"}))
+	if rotated {
+		appendAuditWarn(st, map[string]any{"at": stt.LastRotation.At, "event": "rotate", "from": prev, "to": a.ID, "reason": "manual pin"})
 	}
-	fatal(st.SaveState(stt))
-	fmt.Printf("pinned %s (export=%s)\n", a.ID, exportPathFor(st, *exportDir))
+	fmt.Printf("pinned %s (export=%s)\n", a.ID, exportPath)
 }
 
 func cmdUnuse(args []string) {
@@ -441,7 +620,7 @@ func cmdRemove(args []string) {
 	fs := flag.NewFlagSet("remove", flag.ExitOnError)
 	stateDir := fs.String("state-dir", "", "state directory")
 	exportDir := fs.String("export-dir", "", "shared export directory")
-	_ = fs.Parse(args)
+	_ = parseFlagsInterspersed(fs, args)
 	if fs.NArg() != 1 {
 		fatal(errors.New("usage: agyquota remove <account-id>"))
 	}
@@ -452,37 +631,75 @@ func cmdRemove(args []string) {
 	stt, err := st.LoadState()
 	fatal(err)
 	id := fs.Arg(0)
-	if err := st.DeleteAccount(id); err != nil {
+	if _, err := st.LoadAccount(id); err != nil {
 		fatal(err)
 	}
+	prevState := *stt
 	if stt.Pin == id {
 		stt.Pin = ""
 	}
-	if stt.Current == id {
+	exportPath := exportPathFor(st, *exportDir)
+	wasCurrent := stt.Current == id
+	var prevExport fileSnapshot
+	var rotateAudit map[string]any
+	if wasCurrent {
 		accounts, err := st.ListAccounts()
 		fatal(err)
-		dec := policy.Decide(stt, accounts, time.Now())
-		var target *domain.Account
+		remaining := make([]*domain.Account, 0, len(accounts))
 		for _, a := range accounts {
+			if a.ID != id {
+				remaining = append(remaining, a)
+			}
+		}
+		dec := policy.Decide(stt, remaining, time.Now())
+		var target *domain.Account
+		for _, a := range remaining {
 			if a.ID == dec.TargetID {
 				target = a
 				break
 			}
 		}
+		prevExport, err = snapshotFile(exportPath)
+		fatal(err)
 		if target != nil {
-			if err := export.Token(exportPathFor(st, *exportDir), target.Token); err != nil {
-				fatal(err)
-			}
+			fatal(export.Token(exportPath, target.Token))
 			now := time.Now().UTC().Format(time.RFC3339)
 			stt.Current = target.ID
 			stt.LastRotation = &domain.LastRotation{At: now, From: id, To: target.ID, Reason: "current account removed"}
-			fatal(st.AppendAudit(map[string]any{"at": now, "event": "rotate", "from": id, "to": target.ID, "reason": "current account removed"}))
+			rotateAudit = map[string]any{"at": now, "event": "rotate", "from": id, "to": target.ID, "reason": "current account removed"}
 		} else {
+			if err := os.Remove(exportPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fatal(err)
+			}
 			stt.Current = ""
 		}
 	}
-	fatal(st.AppendAudit(map[string]any{"at": time.Now().UTC().Format(time.RFC3339), "event": "remove", "account": id}))
-	fatal(st.SaveState(stt))
+	if err := st.SaveState(stt); err != nil {
+		if wasCurrent {
+			if rerr := restoreFile(exportPath, prevExport); rerr != nil {
+				fmt.Fprintf(os.Stderr, "warning: restore export %s failed: %v\n", exportPath, rerr)
+			}
+		}
+		fatal(err)
+	}
+	if err := st.DeleteAccount(id); err != nil {
+		if rerr := st.SaveState(&prevState); rerr != nil {
+			fmt.Fprintf(os.Stderr, "warning: rollback state failed: %v\n", rerr)
+		}
+		if wasCurrent {
+			if rerr := restoreFile(exportPath, prevExport); rerr != nil {
+				fmt.Fprintf(os.Stderr, "warning: restore export %s failed: %v\n", exportPath, rerr)
+			}
+		}
+		fatal(err)
+	}
+	if err := os.RemoveAll(st.ProbeDir(id)); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: remove probe dir %s: %v\n", st.ProbeDir(id), err)
+	}
+	if rotateAudit != nil {
+		appendAuditWarn(st, rotateAudit)
+	}
+	appendAuditWarn(st, map[string]any{"at": time.Now().UTC().Format(time.RFC3339), "event": "remove", "account": id})
 	fmt.Printf("removed %s (current=%s)\n", id, stt.Current)
 }
 
@@ -525,20 +742,11 @@ func cmdSetPolicy(args []string) {
 	rotateBelow := fs.Int("rotate-below", -1, "rotate below percent")
 	stickyAbove := fs.Int("sticky-above", -1, "sticky above percent")
 	margin := fs.Int("margin", -1, "rotation margin")
-	probeTimeout := fs.Int("probe-timeout", 0, "probe timeout seconds")
+	probeTimeout := fs.Duration("probe-timeout", 0, "probe timeout (duration >= 1s; truncated to whole seconds)")
 	maxFailures := fs.Int("max-failures", 0, "max consecutive failures")
 	_ = fs.Parse(args)
-	st := store.New(*stateDir)
-	unlock, err := st.Lock()
-	fatal(err)
-	defer unlock()
-	stt, err := st.LoadState()
-	fatal(err)
-	visited := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
-	if visited["poll"] && *poll <= 0 {
-		fatal(errors.New("--poll must be greater than 0"))
-	}
+	visited := visitedFlags(fs)
+	fatal(validatePolicyFlags(visited, *targetGroup, *poll))
 	if visited["rotate-below"] && (*rotateBelow < 0 || *rotateBelow > 100) {
 		fatal(errors.New("--rotate-below must be between 0 and 100"))
 	}
@@ -548,12 +756,18 @@ func cmdSetPolicy(args []string) {
 	if visited["margin"] && *margin < 0 {
 		fatal(errors.New("--margin must be 0 or greater"))
 	}
-	if visited["probe-timeout"] && *probeTimeout <= 0 {
-		fatal(errors.New("--probe-timeout must be greater than 0"))
+	if visited["probe-timeout"] {
+		fatal(validateProbeTimeout(*probeTimeout))
 	}
 	if visited["max-failures"] && *maxFailures <= 0 {
 		fatal(errors.New("--max-failures must be greater than 0"))
 	}
+	st := store.New(*stateDir)
+	unlock, err := st.Lock()
+	fatal(err)
+	defer unlock()
+	stt, err := st.LoadState()
+	fatal(err)
 	if visited["target-group"] {
 		stt.Policy.TargetGroup = *targetGroup
 	}
@@ -570,7 +784,9 @@ func cmdSetPolicy(args []string) {
 		stt.Policy.Margin = *margin
 	}
 	if visited["probe-timeout"] {
-		stt.Policy.ProbeTimeoutSeconds = *probeTimeout
+		// Policy stores probe_timeout_seconds as an int, so sub-second
+		// fractions are truncated toward zero (values < 1s are rejected above).
+		stt.Policy.ProbeTimeoutSeconds = int(*probeTimeout / time.Second)
 	}
 	if visited["max-failures"] {
 		stt.Policy.MaxConsecutiveFailures = *maxFailures
