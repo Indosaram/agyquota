@@ -94,6 +94,10 @@ func (s *Store) AuditPath() string {
 	return filepath.Join(s.Dir, "audit.jsonl")
 }
 
+func (s *Store) AuthKeysPath() string {
+	return filepath.Join(s.Dir, "auth-keys.json")
+}
+
 // ValidateAccountID checks that id is safe to use as an account filename stem.
 func ValidateAccountID(id string) error {
 	if !validAccountIDRe.MatchString(id) {

@@ -186,3 +186,42 @@ agyquota client setup --mount /mnt/agy-export/antigravity-oauth-token --link --n
 - `add --login`의 대화형 로그인 전체 경로는 자동 테스트하지 않았습니다.
 - 유닛/통합 테스트는 가짜 `agy` 스크립트로 수행하며, 실제 계정 2개를 동시에 붙인 검증은 아직 진행하지 않았습니다.
 - 다계정 로테이션이 각 서비스 약관에 저촉되는지는 사용자 판단 영역입니다.
+
+## 공용 서버 모드 (내장 HTTP/HTTPS + 서버 발급 인증키)
+
+NFS/SMB 마운트 대신 바이너리 자체의 HTTP/HTTPS 서버와 서버 발급 API 인증키로 원격 클라이언트를 연결할 수 있습니다.
+
+### 1. 서버: 인증키 발급 및 HTTP/HTTPS 데몬 실행
+
+```bash
+# 인증키 발급 (평문은 1회만 출력, 서버에는 SHA-256 해시만 auth-keys.json(0600)에 저장)
+agyquota key create --name macbook-pro
+agyquota key list
+agyquota key revoke <key-id>
+
+# 내장 HTTP 서버 실행 (활성 키가 없으면 시작 시 default 키를 자동 발급해 1회 출력)
+agyquota serve --listen :8080
+
+# 직접 TLS를 붙이는 경우 (또는 앞단에 Caddy/Nginx로 HTTPS 종단)
+agyquota serve --listen :8443 --tls-cert /path/to/fullchain.pem --tls-key /path/to/privkey.pem
+```
+
+- `GET /healthz`: 무인증 헬스체크
+- `GET /v1/token`: `Authorization: Bearer <API키>` 필수, `ETag` / `If-None-Match`(`304 Not Modified`) 지원, `key create` / `key revoke`는 서버 재시작 없이 즉시 반영
+
+### 2. 클라이언트: 서버 주소 + 인증키로 연결
+
+```bash
+# macOS (로컬 파일 + 키체인 동기화 + LaunchAgent 등록)
+agyquota client setup --server https://quota.example.com --api-key agyk_...
+
+# Linux / 키체인 없는 환경 (file 모드)
+agyquota client setup --server https://quota.example.com --api-key agyk_... --link --no-agent
+
+# 환경변수로 키 전달 가능 (셸 히스토리 노출 방지)
+AGYQUOTA_API_KEY=agyk_... agyquota client setup --server https://quota.example.com
+
+# 수동 동기화 및 정합성 확인
+agyquota client sync --once
+agyquota client check
+```

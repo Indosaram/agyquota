@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"agyquota/internal/atomicfile"
+	"agyquota/internal/auth"
 	"agyquota/internal/client"
 	"agyquota/internal/daemon"
 	"agyquota/internal/domain"
 	"agyquota/internal/export"
+	"agyquota/internal/httpapi"
 	"agyquota/internal/policy"
 	"agyquota/internal/probe"
 	"agyquota/internal/store"
@@ -53,6 +55,8 @@ func main() {
 		cmdStatus(os.Args[2:])
 	case "set-policy":
 		cmdSetPolicy(os.Args[2:])
+	case "key":
+		cmdKey(os.Args[2:])
 	case "client":
 		cmdClient(os.Args[2:])
 	case "version", "--version", "-v":
@@ -81,6 +85,7 @@ commands:
   remove      delete an account
   status      show current state
   set-policy  update rotation policy
+  key         create | list | revoke (server API keys)
   client      setup | sync | check
   version`)
 	os.Exit(code)
@@ -353,6 +358,9 @@ func cmdServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	tf := registerTickFlags(fs)
 	once := fs.Bool("once", false, "run one tick and exit")
+	listen := fs.String("listen", "", "HTTP/HTTPS listen address for remote clients (e.g. :8080)")
+	tlsCert := fs.String("tls-cert", "", "TLS certificate PEM path (requires --tls-key)")
+	tlsKey := fs.String("tls-key", "", "TLS private key PEM path (requires --tls-cert)")
 	_ = fs.Parse(args)
 
 	d := buildTickDaemon(fs, tf)
@@ -360,9 +368,138 @@ func cmdServe(args []string) {
 		runTickOnce(d)
 		return
 	}
+	if (*tlsCert != "" || *tlsKey != "") && strings.TrimSpace(*listen) == "" {
+		fatal(errors.New("--tls-cert and --tls-key require --listen"))
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		fatal(errors.New("both --tls-cert and --tls-key must be set together"))
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	fatal(d.Serve(ctx))
+
+	if strings.TrimSpace(*listen) == "" {
+		fatal(d.Serve(ctx))
+		return
+	}
+
+	// Ensure at least one active API key exists before exposing the HTTP server.
+	unlock, err := d.Store.Lock()
+	fatal(err)
+	rec, plain, created, err := auth.EnsureActive(d.Store.AuthKeysPath(), "default", time.Now())
+	unlock()
+	fatal(err)
+	if created {
+		appendAuditWarn(d.Store, map[string]any{
+			"at":     rec.CreatedAt,
+			"event":  "key_create",
+			"key_id": rec.ID,
+			"name":   rec.Name,
+		})
+		fmt.Printf("issued default API key (save now, shown once):\n  id=%s name=%s\n  key=%s\n", rec.ID, rec.Name, plain)
+	}
+
+	apiSrv := &httpapi.Server{
+		Addr:       strings.TrimSpace(*listen),
+		ExportPath: d.ExportPath,
+		KeysPath:   d.Store.AuthKeysPath(),
+		TLSCert:    *tlsCert,
+		TLSKey:     *tlsKey,
+		Logf:       logf,
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	errCh := make(chan error, 2)
+	go func() {
+		err := d.Serve(runCtx)
+		cancel()
+		errCh <- err
+	}()
+	go func() {
+		err := apiSrv.ListenAndServe(runCtx)
+		cancel()
+		errCh <- err
+	}()
+
+	var firstErr error
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	fatal(firstErr)
+}
+
+func cmdKey(args []string) {
+	if len(args) < 1 {
+		fatal(errors.New("usage: agyquota key <create|list|revoke> [flags]"))
+	}
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("key create", flag.ExitOnError)
+		stateDir := fs.String("state-dir", "", "state directory")
+		name := fs.String("name", "", "optional label for the key (e.g. macbook)")
+		_ = parseFlagsInterspersed(fs, args[1:])
+		st := store.New(*stateDir)
+		unlock, err := st.Lock()
+		fatal(err)
+		defer unlock()
+		rec, plain, err := auth.Create(st.AuthKeysPath(), *name, time.Now())
+		fatal(err)
+		appendAuditWarn(st, map[string]any{
+			"at":     rec.CreatedAt,
+			"event":  "key_create",
+			"key_id": rec.ID,
+			"name":   rec.Name,
+		})
+		fmt.Printf("id:     %s\n", rec.ID)
+		if rec.Name != "" {
+			fmt.Printf("name:   %s\n", rec.Name)
+		}
+		fmt.Printf("key:    %s\n", plain)
+		fmt.Println("note:   save this key now; only its SHA-256 hash is stored on the server")
+	case "list":
+		fs := flag.NewFlagSet("key list", flag.ExitOnError)
+		stateDir := fs.String("state-dir", "", "state directory")
+		_ = fs.Parse(args[1:])
+		st := store.New(*stateDir)
+		keys, err := auth.Load(st.AuthKeysPath())
+		fatal(err)
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "ID\tNAME\tPREFIX\tSTATUS\tCREATED")
+		for _, k := range keys {
+			status := "active"
+			if !k.Active() {
+				status = "revoked@" + shortTime(k.RevokedAt)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", k.ID, k.Name, k.Prefix, status, shortTime(k.CreatedAt))
+		}
+		_ = w.Flush()
+	case "revoke":
+		fs := flag.NewFlagSet("key revoke", flag.ExitOnError)
+		stateDir := fs.String("state-dir", "", "state directory")
+		_ = parseFlagsInterspersed(fs, args[1:])
+		if fs.NArg() != 1 {
+			fatal(errors.New("usage: agyquota key revoke <key-id>"))
+		}
+		st := store.New(*stateDir)
+		unlock, err := st.Lock()
+		fatal(err)
+		defer unlock()
+		rec, err := auth.Revoke(st.AuthKeysPath(), fs.Arg(0), time.Now())
+		fatal(err)
+		appendAuditWarn(st, map[string]any{
+			"at":     rec.RevokedAt,
+			"event":  "key_revoke",
+			"key_id": rec.ID,
+			"name":   rec.Name,
+		})
+		fmt.Printf("revoked %s (%s)\n", rec.ID, rec.Prefix)
+	default:
+		fatal(fmt.Errorf("unknown key command %q", args[0]))
+	}
 }
 
 func cmdExport(args []string) {
@@ -796,26 +933,50 @@ func cmdSetPolicy(args []string) {
 	fmt.Println(string(b))
 }
 
-func loadOrDefaultConfig(configPath, mount string, noKeychain bool, poll int) *client.Config {
+func resolveAPIKey(flagVal string) string {
+	if strings.TrimSpace(flagVal) != "" {
+		return strings.TrimSpace(flagVal)
+	}
+	return strings.TrimSpace(os.Getenv("AGYQUOTA_API_KEY"))
+}
+
+func loadOrDefaultConfig(configPath, mount, server, apiKey string, noKeychain bool, poll int) *client.Config {
 	cfg, err := client.LoadConfig(configPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			fatal(fmt.Errorf("load client config %s: %w", configPath, err))
 		}
-		if mount == "" {
-			fatal(fmt.Errorf("no client config at %s; pass --mount: %w", configPath, err))
+		if mount == "" && server == "" {
+			fatal(fmt.Errorf("no client config at %s; pass --mount or --server: %w", configPath, err))
 		}
 		cfg = &client.Config{
 			Mode:        client.ModeSync,
 			Mount:       mount,
+			Server:      server,
+			APIKey:      strings.TrimSpace(apiKey),
 			LocalToken:  client.DefaultTokenPath(),
 			PollSeconds: 2,
 		}
 	} else if cfg == nil {
 		fatal(fmt.Errorf("client config %s is empty", configPath))
 	}
+	if mount != "" && server != "" {
+		fatal(errors.New("cannot specify both --mount and --server"))
+	}
 	if mount != "" {
 		cfg.Mount = mount
+		cfg.Server = ""
+		cfg.APIKey = ""
+	}
+	if server != "" {
+		cfg.Server = server
+		cfg.Mount = ""
+	}
+	if strings.TrimSpace(apiKey) != "" {
+		cfg.APIKey = strings.TrimSpace(apiKey)
+	}
+	if cfg.Server != "" && cfg.APIKey == "" {
+		cfg.APIKey = resolveAPIKey("")
 	}
 	if noKeychain {
 		cfg.NoKeychain = true
@@ -850,14 +1011,20 @@ func cmdClient(args []string) {
 	case "setup":
 		fs := flag.NewFlagSet("client setup", flag.ExitOnError)
 		mount := fs.String("mount", "", "path to mounted token file")
+		server := fs.String("server", "", "remote agyquota HTTP/HTTPS server URL")
+		apiKey := fs.String("api-key", "", "server-issued API key (or set AGYQUOTA_API_KEY)")
 		link := fs.Bool("link", false, "file mode: copy-sync local token without keychain (legacy flag name)")
 		noAgent := fs.Bool("no-agent", false, "do not install the macOS LaunchAgent")
 		noKeychain := fs.Bool("no-keychain", false, "do not touch the macOS keychain")
 		configPath := fs.String("config", "", "client config path")
 		localToken := fs.String("local-token", "", "local token path override")
 		_ = fs.Parse(args[1:])
-		if *mount == "" {
-			fatal(errors.New("--mount is required"))
+		if (*mount == "") == (*server == "") {
+			fatal(errors.New("exactly one of --mount or --server is required"))
+		}
+		key := resolveAPIKey(*apiKey)
+		if *server != "" && key == "" {
+			fatal(errors.New("--api-key (or AGYQUOTA_API_KEY) is required when using --server"))
 		}
 		mode := client.ModeSync
 		if *link {
@@ -867,6 +1034,8 @@ func cmdClient(args []string) {
 		fatal(err)
 		cfg, summary, err := client.Setup(client.Options{
 			Mount:        *mount,
+			Server:       *server,
+			APIKey:       key,
 			Mode:         mode,
 			LocalToken:   *localToken,
 			ConfigPath:   *configPath,
@@ -881,11 +1050,17 @@ func cmdClient(args []string) {
 			if cp == "" {
 				cp = client.DefaultConfigPath()
 			}
-			fmt.Printf("\nconfig: %s (mode=%s mount=%s)\n", cp, cfg.Mode, cfg.Mount)
+			if cfg.Server != "" {
+				fmt.Printf("\nconfig: %s (mode=%s server=%s)\n", cp, cfg.Mode, cfg.Server)
+			} else {
+				fmt.Printf("\nconfig: %s (mode=%s mount=%s)\n", cp, cfg.Mode, cfg.Mount)
+			}
 		}
 	case "sync":
 		fs := flag.NewFlagSet("client sync", flag.ExitOnError)
 		mount := fs.String("mount", "", "mount path override")
+		server := fs.String("server", "", "remote server URL override")
+		apiKey := fs.String("api-key", "", "API key override (or AGYQUOTA_API_KEY)")
 		configPath := fs.String("config", "", "client config path")
 		once := fs.Bool("once", false, "sync once and exit")
 		poll := fs.Int("poll", 0, "poll interval seconds override")
@@ -895,13 +1070,17 @@ func cmdClient(args []string) {
 		if cfgPath == "" {
 			cfgPath = client.DefaultConfigPath()
 		}
-		cfg := loadOrDefaultConfig(cfgPath, *mount, *noKeychain, *poll)
+		cfg := loadOrDefaultConfig(cfgPath, *mount, *server, *apiKey, *noKeychain, *poll)
 		kc := clientKeychain(cfg)
 		s := &client.Syncer{Config: cfg, Keychain: kc, Logf: logf}
 		if *once {
 			changed, err := s.SyncOnce()
 			fatal(err)
-			fmt.Printf("sync once: changed=%v mount=%s\n", changed, cfg.Mount)
+			if cfg.Server != "" {
+				fmt.Printf("sync once: changed=%v server=%s\n", changed, cfg.Server)
+			} else {
+				fmt.Printf("sync once: changed=%v mount=%s\n", changed, cfg.Mount)
+			}
 			return
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -910,6 +1089,8 @@ func cmdClient(args []string) {
 	case "check":
 		fs := flag.NewFlagSet("client check", flag.ExitOnError)
 		mount := fs.String("mount", "", "mount path override")
+		server := fs.String("server", "", "remote server URL override")
+		apiKey := fs.String("api-key", "", "API key override (or AGYQUOTA_API_KEY)")
 		configPath := fs.String("config", "", "client config path")
 		noKeychain := fs.Bool("no-keychain", false, "do not check the keychain")
 		agyPath := fs.String("agy", "agy", "agy binary")
@@ -918,7 +1099,7 @@ func cmdClient(args []string) {
 		if cfgPath == "" {
 			cfgPath = client.DefaultConfigPath()
 		}
-		cfg := loadOrDefaultConfig(cfgPath, *mount, *noKeychain, 0)
+		cfg := loadOrDefaultConfig(cfgPath, *mount, *server, *apiKey, *noKeychain, 0)
 		res := client.Check(cfg, clientKeychain(cfg), *agyPath)
 		for _, d := range res.Details {
 			fmt.Println(d)

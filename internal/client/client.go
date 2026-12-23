@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +38,9 @@ var ErrKeychainNotFound = errors.New("keychain item not found")
 // Config holds client-side sync configuration.
 type Config struct {
 	Mode        string `json:"mode"`
-	Mount       string `json:"mount"`
+	Mount       string `json:"mount,omitempty"`
+	Server      string `json:"server,omitempty"`
+	APIKey      string `json:"api_key,omitempty"`
 	LocalToken  string `json:"local_token"`
 	PollSeconds int    `json:"poll_seconds"`
 	NoKeychain  bool   `json:"no_keychain,omitempty"`
@@ -336,6 +339,9 @@ func tokenMatchesOrNewer(actual, mountData []byte) (bool, string) {
 // Options configures Setup.
 type Options struct {
 	Mount        string
+	Server       string
+	APIKey       string
+	HTTPClient   *http.Client
 	Mode         string
 	LocalToken   string
 	ConfigPath   string
@@ -355,19 +361,49 @@ func Setup(opts Options) (*Config, string, error) {
 	if mode != ModeSync && mode != ModeFile {
 		return nil, "", fmt.Errorf("invalid mode %q (want %q or %q)", mode, ModeSync, ModeFile)
 	}
-	if strings.TrimSpace(opts.Mount) == "" {
-		return nil, "", errors.New("mount path is required")
+	hasMount := strings.TrimSpace(opts.Mount) != ""
+	hasServer := strings.TrimSpace(opts.Server) != ""
+	if hasMount == hasServer {
+		return nil, "", errors.New("exactly one of mount path or server URL is required")
 	}
-	mountPath, err := filepath.Abs(opts.Mount)
-	if err != nil {
-		return nil, "", fmt.Errorf("resolve mount path: %w", err)
-	}
-	mountData, err := os.ReadFile(mountPath)
-	if err != nil {
-		return nil, "", fmt.Errorf("read mount token: %w", err)
-	}
-	if err := domain.ValidateToken(mountData); err != nil {
-		return nil, "", fmt.Errorf("invalid mount token: %w", err)
+	var (
+		mountPath       string
+		serverURL       string
+		apiKey          string
+		initialETag     string
+		initialRemote   []byte
+		err             error
+	)
+	if hasServer {
+		serverURL, err = NormalizeServerURL(opts.Server)
+		if err != nil {
+			return nil, "", err
+		}
+		apiKey = strings.TrimSpace(opts.APIKey)
+		if apiKey == "" {
+			return nil, "", errors.New("api key is required when using --server")
+		}
+		remoteData, etag, _, fetchErr := FetchRemoteToken(context.Background(), opts.HTTPClient, serverURL, apiKey, "")
+		if fetchErr != nil {
+			return nil, "", fmt.Errorf("fetch server token: %w", fetchErr)
+		}
+		if err := domain.ValidateToken(remoteData); err != nil {
+			return nil, "", fmt.Errorf("invalid server token: %w", err)
+		}
+		initialETag = etag
+		initialRemote = remoteData
+	} else {
+		mountPath, err = filepath.Abs(opts.Mount)
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve mount path: %w", err)
+		}
+		mountData, readErr := os.ReadFile(mountPath)
+		if readErr != nil {
+			return nil, "", fmt.Errorf("read mount token: %w", readErr)
+		}
+		if err := domain.ValidateToken(mountData); err != nil {
+			return nil, "", fmt.Errorf("invalid mount token: %w", err)
+		}
 	}
 
 	localToken := opts.LocalToken
@@ -444,6 +480,8 @@ func Setup(opts Options) (*Config, string, error) {
 	cfg := &Config{
 		Mode:        mode,
 		Mount:       mountPath,
+		Server:      serverURL,
+		APIKey:      apiKey,
 		LocalToken:  localToken,
 		PollSeconds: defaultPollSeconds,
 		NoKeychain:  noKeychain,
@@ -452,7 +490,10 @@ func Setup(opts Options) (*Config, string, error) {
 	switch mode {
 	case ModeFile:
 		syncer := &Syncer{
-			Config: cfg,
+			Config:          cfg,
+			HTTPClient:      opts.HTTPClient,
+			lastETag:        initialETag,
+			lastRemoteToken: initialRemote,
 		}
 		if _, syncErr := syncer.SyncOnce(); syncErr != nil {
 			return nil, "", fmt.Errorf("initial file copy: %w", syncErr)
@@ -460,15 +501,22 @@ func Setup(opts Options) (*Config, string, error) {
 		if err := SaveConfig(configPath, cfg); err != nil {
 			return nil, "", err
 		}
-		summary = append(summary, fmt.Sprintf("synced mount token to local regular file %s (mode=file, 0600, poll=%ds)", localToken, cfg.PollSeconds))
+		sourceLabel := "mount"
+		if cfg.Server != "" {
+			sourceLabel = "server"
+		}
+		summary = append(summary, fmt.Sprintf("synced %s token to local regular file %s (mode=file, 0600, poll=%ds)", sourceLabel, localToken, cfg.PollSeconds))
 		summary = append(summary, fmt.Sprintf("saved client config to %s (mode=file)", configPath))
 		if runtime.GOOS == "darwin" {
 			summary = append(summary, "note: on macOS, CLI agy reads Keychain before the token file; use mode=sync unless Keychain is unavailable")
 		}
 	case ModeSync:
 		syncer := &Syncer{
-			Config:   cfg,
-			Keychain: kc,
+			Config:          cfg,
+			Keychain:        kc,
+			HTTPClient:      opts.HTTPClient,
+			lastETag:        initialETag,
+			lastRemoteToken: initialRemote,
 		}
 		changed, syncErr := syncer.SyncOnce()
 		if syncErr != nil {
@@ -605,9 +653,44 @@ func xmlEscape(s string) string {
 
 // Syncer keeps the local token file and optional keychain entry aligned with Mount.
 type Syncer struct {
-	Config   *Config
-	Keychain Keychain
-	Logf     func(format string, args ...any)
+	Config          *Config
+	Keychain        Keychain
+	HTTPClient      *http.Client
+	Logf            func(format string, args ...any)
+	lastETag        string
+	lastRemoteToken []byte
+}
+
+func (s *Syncer) readSourceToken(ctx context.Context) ([]byte, error) {
+	if strings.TrimSpace(s.Config.Server) != "" {
+		data, etag, notModified, err := FetchRemoteToken(ctx, s.HTTPClient, s.Config.Server, s.Config.APIKey, s.lastETag)
+		if err != nil {
+			return nil, err
+		}
+		if notModified {
+			if len(s.lastRemoteToken) > 0 {
+				return s.lastRemoteToken, nil
+			}
+			data, etag, _, err = FetchRemoteToken(ctx, s.HTTPClient, s.Config.Server, s.Config.APIKey, "")
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := domain.ValidateToken(data); err != nil {
+			return nil, fmt.Errorf("invalid server token: %w", err)
+		}
+		s.lastETag = etag
+		s.lastRemoteToken = append([]byte(nil), data...)
+		return data, nil
+	}
+	mountData, err := os.ReadFile(s.Config.Mount)
+	if err != nil {
+		return nil, fmt.Errorf("read mount token: %w", err)
+	}
+	if err := domain.ValidateToken(mountData); err != nil {
+		return nil, fmt.Errorf("invalid mount token: %w", err)
+	}
+	return mountData, nil
 }
 
 // SyncOnce validates the mount token, merges it with valid local file and
@@ -645,12 +728,9 @@ func (s *Syncer) SyncOnceContext(ctx context.Context) (bool, error) {
 	if useKeychain && s.Keychain == nil {
 		return false, errors.New("keychain is nil")
 	}
-	mountData, err := os.ReadFile(s.Config.Mount)
+	mountData, err := s.readSourceToken(ctx)
 	if err != nil {
-		return false, fmt.Errorf("read mount token: %w", err)
-	}
-	if err := domain.ValidateToken(mountData); err != nil {
-		return false, fmt.Errorf("invalid mount token: %w", err)
+		return false, err
 	}
 
 	localData, localReadErr := os.ReadFile(s.Config.LocalToken)
@@ -739,7 +819,11 @@ func (s *Syncer) syncLoopWithInterval(ctx context.Context, interval time.Duratio
 				continue
 			}
 			if changed && s.Logf != nil {
-				s.Logf("synced local token from mount")
+				if s.Config.Server != "" {
+					s.Logf("synced local token from server")
+				} else {
+					s.Logf("synced local token from mount")
+				}
 			}
 		}
 	}
@@ -784,18 +868,37 @@ func Check(cfg *Config, kc Keychain, agyPath string) CheckResult {
 		return res
 	}
 
-	mountData, err := os.ReadFile(cfg.Mount)
-	if err != nil {
-		res.OK = false
-		res.Details = append(res.Details, fmt.Sprintf("FAIL mount: %v", err))
-		return res
+	var (
+		mountData []byte
+		err       error
+	)
+	if strings.TrimSpace(cfg.Server) != "" {
+		mountData, _, _, err = FetchRemoteToken(context.Background(), nil, cfg.Server, cfg.APIKey, "")
+		if err != nil {
+			res.OK = false
+			res.Details = append(res.Details, fmt.Sprintf("FAIL server: %v", err))
+			return res
+		}
+		if err := domain.ValidateToken(mountData); err != nil {
+			res.OK = false
+			res.Details = append(res.Details, fmt.Sprintf("FAIL server token invalid: %v", err))
+			return res
+		}
+		res.Details = append(res.Details, fmt.Sprintf("OK server valid (%s)", cfg.Server))
+	} else {
+		mountData, err = os.ReadFile(cfg.Mount)
+		if err != nil {
+			res.OK = false
+			res.Details = append(res.Details, fmt.Sprintf("FAIL mount: %v", err))
+			return res
+		}
+		if err := domain.ValidateToken(mountData); err != nil {
+			res.OK = false
+			res.Details = append(res.Details, fmt.Sprintf("FAIL mount token invalid: %v", err))
+			return res
+		}
+		res.Details = append(res.Details, fmt.Sprintf("OK mount valid (%s)", cfg.Mount))
 	}
-	if err := domain.ValidateToken(mountData); err != nil {
-		res.OK = false
-		res.Details = append(res.Details, fmt.Sprintf("FAIL mount token invalid: %v", err))
-		return res
-	}
-	res.Details = append(res.Details, fmt.Sprintf("OK mount valid (%s)", cfg.Mount))
 
 	switch cfg.Mode {
 	case ModeFile, ModeSync:
