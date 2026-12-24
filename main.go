@@ -24,6 +24,7 @@ import (
 	"agyquota/internal/export"
 	"agyquota/internal/httpapi"
 	"agyquota/internal/policy"
+	"agyquota/internal/pool"
 	"agyquota/internal/probe"
 	"agyquota/internal/store"
 )
@@ -86,7 +87,7 @@ commands:
   status      show current state
   set-policy  update rotation policy
   key         create | list | revoke (server API keys)
-  client      setup | sync | check
+  client      setup | sync | check | pool
   version`)
 	os.Exit(code)
 }
@@ -403,6 +404,7 @@ func cmdServe(args []string) {
 		Addr:       strings.TrimSpace(*listen),
 		ExportPath: d.ExportPath,
 		KeysPath:   d.Store.AuthKeysPath(),
+		Store:      d.Store,
 		TLSCert:    *tlsCert,
 		TLSKey:     *tlsKey,
 		Logf:       logf,
@@ -1005,7 +1007,7 @@ func clientKeychain(cfg *client.Config) client.Keychain {
 
 func cmdClient(args []string) {
 	if len(args) < 1 {
-		fatal(errors.New("usage: agyquota client <setup|sync|check> [flags]"))
+		fatal(errors.New("usage: agyquota client <setup|sync|check|pool> [flags]"))
 	}
 	switch args[0] {
 	case "setup":
@@ -1107,6 +1109,33 @@ func cmdClient(args []string) {
 		if !res.OK {
 			os.Exit(1)
 		}
+	case "pool":
+		fs := flag.NewFlagSet("client pool", flag.ExitOnError)
+		server := fs.String("server", "", "remote server URL override")
+		apiKey := fs.String("api-key", "", "API key override (or AGYQUOTA_API_KEY)")
+		configPath := fs.String("config", "", "client config path")
+		asJSON := fs.Bool("json", false, "print the raw JSON snapshot")
+		_ = fs.Parse(args[1:])
+		cfgPath := *configPath
+		if cfgPath == "" {
+			cfgPath = client.DefaultConfigPath()
+		}
+		cfg := loadOrDefaultConfig(cfgPath, "", *server, *apiKey, false, 0)
+		if cfg.Server == "" {
+			fatal(fmt.Errorf("client pool needs a remote server: %s has no server; pass --server", cfgPath))
+		}
+		if cfg.APIKey == "" {
+			fatal(errors.New("--api-key (or AGYQUOTA_API_KEY) is required"))
+		}
+		snap, err := client.FetchRemotePool(context.Background(), nil, cfg.Server, cfg.APIKey)
+		fatal(err)
+		if *asJSON {
+			b, err := json.MarshalIndent(snap, "", "  ")
+			fatal(err)
+			fmt.Println(string(b))
+			return
+		}
+		fatal(pool.Render(os.Stdout, snap, time.Now()))
 	default:
 		fatal(fmt.Errorf("unknown client command %q", args[0]))
 	}

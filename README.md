@@ -208,6 +208,7 @@ agyquota serve --listen :8443 --tls-cert /path/to/fullchain.pem --tls-key /path/
 
 - `GET /healthz`: 무인증 헬스체크
 - `GET /v1/token`: `Authorization: Bearer <API키>` 필수, `ETag` / `If-None-Match`(`304 Not Modified`) 지원, `key create` / `key revoke`는 서버 재시작 없이 즉시 반영
+- `GET /v1/pool`: 같은 키 인증, 읽기 전용. 계정별 Gemini·Claude 주간/5시간 남은 % 와 초기화 시각, 현재 계정, 그룹별 합계(쓸 수 있는 계정 수·가장 많이 남은 계정·다음 초기화·소진 계정 복귀 시각). 토큰은 넣지 않고 메일은 `ab***@example.com` 처럼 가립니다.
 
 ### 2. 클라이언트: 서버 주소 + 인증키로 연결
 
@@ -224,4 +225,10 @@ AGYQUOTA_API_KEY=agyk_... agyquota client setup --server https://quota.example.c
 # 수동 동기화 및 정합성 확인
 agyquota client sync --once
 agyquota client check
+
+# 풀 전체 남은 양·초기화 시각 (client.json 의 서버·키 사용, 시각은 UTC)
+agyquota client pool
+agyquota client pool --json
+# 마운트 모드 설정이거나 설정이 없으면 서버를 직접 지정
+AGYQUOTA_API_KEY=agyk_... agyquota client pool --server https://quota.example.com
 ```

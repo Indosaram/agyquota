@@ -520,9 +520,9 @@ func TestEarliestFutureReset(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := earliestFutureReset(tc.accounts, domain.GroupClaude, now)
+			got := EarliestFutureReset(tc.accounts, domain.GroupClaude, now)
 			if !got.Equal(tc.want) {
-				t.Fatalf("earliestFutureReset() = %v, want %v", got, tc.want)
+				t.Fatalf("EarliestFutureReset() = %v, want %v", got, tc.want)
 			}
 		})
 	}

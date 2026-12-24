@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -9,8 +10,10 @@ import (
 	"time"
 
 	"agyquota/internal/auth"
+	"agyquota/internal/domain"
 	"agyquota/internal/export"
 	"agyquota/internal/httpapi"
+	"agyquota/internal/store"
 )
 
 func TestRemoteSetupSyncAndRevoke(t *testing.T) {
@@ -116,5 +119,31 @@ func TestRemoteSetupSyncAndRevoke(t *testing.T) {
 	}
 	if _, err := syncer.SyncOnce(); err == nil {
 		t.Fatalf("expected SyncOnce to fail after key revocation")
+	}
+}
+
+func TestFetchRemotePool(t *testing.T) {
+	st := store.New(t.TempDir())
+	weekly := 55
+	if err := st.SaveAccount(&domain.Account{ID: "ag-1", Health: domain.HealthOK, Quota: map[string]domain.QuotaGroup{domain.GroupClaude: {Weekly: &weekly, Enabled: true}}}); err != nil {
+		t.Fatalf("save account: %v", err)
+	}
+	_, apiKey, err := auth.Create(st.AuthKeysPath(), "remote-client", time.Now())
+	if err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+	ts := httptest.NewServer((&httpapi.Server{KeysPath: st.AuthKeysPath(), Store: st}).Handler())
+	defer ts.Close()
+
+	// A saved client config holds the /v1/token URL; the pool lives next to it.
+	snap, err := FetchRemotePool(context.Background(), nil, ts.URL+"/v1/token", apiKey)
+	if err != nil {
+		t.Fatalf("FetchRemotePool: %v", err)
+	}
+	if len(snap.Accounts) != 1 || snap.Groups[domain.GroupClaude].Best != "ag-1" {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	if _, err := FetchRemotePool(context.Background(), nil, ts.URL, "agyk_invalid"); err == nil {
+		t.Fatalf("expected rejection with invalid key")
 	}
 }

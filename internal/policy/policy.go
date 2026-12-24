@@ -72,7 +72,7 @@ func Decide(state *domain.State, accounts []*domain.Account, now time.Time) Deci
 		pinID = state.Pin
 	}
 
-	nextReset := earliestFutureReset(accounts, pol.TargetGroup, now)
+	nextReset := EarliestFutureReset(accounts, pol.TargetGroup, now)
 
 	var (
 		hasAny   bool
@@ -224,7 +224,9 @@ func parseReset(s string) time.Time {
 	return t
 }
 
-func earliestFutureReset(accounts []*domain.Account, targetGroup string, now time.Time) time.Time {
+// EarliestFutureReset returns when the first exhausted healthy account in
+// targetGroup becomes usable again (zero when none is waiting on a reset).
+func EarliestFutureReset(accounts []*domain.Account, targetGroup string, now time.Time) time.Time {
 	var earliest time.Time
 	for _, a := range accounts {
 		if a == nil {
