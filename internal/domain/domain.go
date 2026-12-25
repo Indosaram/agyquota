@@ -40,6 +40,15 @@ type Account struct {
 	ConsecutiveFailures int                   `json:"consecutive_failures,omitempty"`
 }
 
+// Rotation preference values for Policy.Prefer.
+const (
+	// PreferScore picks the account with the most remaining quota (default; "" means the same).
+	PreferScore = "score"
+	// PreferEarliestReset picks the usable account whose weekly quota resets first,
+	// so quota that is about to reset is used up before it is lost.
+	PreferEarliestReset = "earliest_reset"
+)
+
 // Policy controls rotation. Defaults follow the implementation plan.
 type Policy struct {
 	PollSeconds            int    `json:"poll_seconds"`
@@ -49,6 +58,7 @@ type Policy struct {
 	TargetGroup            string `json:"target_group"`
 	ProbeTimeoutSeconds    int    `json:"probe_timeout_seconds"`
 	MaxConsecutiveFailures int    `json:"max_consecutive_failures"`
+	Prefer                 string `json:"prefer,omitempty"`
 }
 
 // DefaultPolicy returns the default rotation policy for multi-client headroom.

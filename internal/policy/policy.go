@@ -73,6 +73,11 @@ func Decide(state *domain.State, accounts []*domain.Account, now time.Time) Deci
 	}
 
 	nextReset := EarliestFutureReset(accounts, pol.TargetGroup, now)
+	earliest := pol.Prefer == domain.PreferEarliestReset
+	better := isBetter
+	if earliest {
+		better = func(a, b scoredAccount) bool { return isEarlierReset(a, b, pol.RotateBelow) }
+	}
 
 	var (
 		hasAny   bool
@@ -110,7 +115,7 @@ func Decide(state *domain.State, accounts []*domain.Account, now time.Time) Deci
 			weekly:      weeklyRemaining(a.Quota[pol.TargetGroup]),
 			weeklyReset: parseReset(a.Quota[pol.TargetGroup].WeeklyReset),
 		}
-		if !hasBest || isBetter(cand, best) {
+		if !hasBest || better(cand, best) {
 			best = cand
 			hasBest = true
 		}
@@ -167,6 +172,11 @@ func Decide(state *domain.State, accounts []*domain.Account, now time.Time) Deci
 		}
 	}
 
+	if earliest {
+		cur := scoredAccount{acct: curAcct, score: curScore, weeklyReset: parseReset(curAcct.Quota[pol.TargetGroup].WeeklyReset)}
+		return decideEarliestReset(cur, best, pol.RotateBelow, nextReset)
+	}
+
 	if curScore >= pol.StickyAbove {
 		return Decision{
 			TargetID:  curAcct.ID,
@@ -191,6 +201,66 @@ func Decide(state *domain.State, accounts []*domain.Account, now time.Time) Deci
 		Reason:    fmt.Sprintf("no better candidate (current %d, best %d, rotate below %d, margin %d)", curScore, best.score, pol.RotateBelow, pol.Margin),
 		NextReset: nextReset,
 	}
+}
+
+// decideEarliestReset keeps a usable current account unless best resets earlier
+// (and still has at least rotateBelow headroom), or current fell below
+// rotateBelow and best has that headroom.
+func decideEarliestReset(cur, best scoredAccount, rotateBelow int, nextReset time.Time) Decision {
+	keep := func(why string) Decision {
+		return Decision{TargetID: cur.acct.ID, Reason: why, NextReset: nextReset}
+	}
+	if best.acct.ID == cur.acct.ID {
+		return keep(fmt.Sprintf("earliest reset first: current %s resets first (score %d)", cur.acct.ID, cur.score))
+	}
+	if best.score < rotateBelow {
+		return keep(fmt.Sprintf("earliest reset first: no candidate with >= %d left", rotateBelow))
+	}
+	switch {
+	case cur.score < rotateBelow:
+		return Decision{TargetID: best.acct.ID, Rotate: true, NextReset: nextReset,
+			Reason: fmt.Sprintf("earliest reset first: %s (%d) below %d -> %s (%d, weekly reset %s)", cur.acct.ID, cur.score, rotateBelow, best.acct.ID, best.score, fmtReset(best.weeklyReset))}
+	case resetsBefore(best.weeklyReset, cur.weeklyReset):
+		return Decision{TargetID: best.acct.ID, Rotate: true, NextReset: nextReset,
+			Reason: fmt.Sprintf("earliest reset first: %s resets %s before %s (%s)", best.acct.ID, fmtReset(best.weeklyReset), cur.acct.ID, fmtReset(cur.weeklyReset))}
+	default:
+		return keep(fmt.Sprintf("earliest reset first: no candidate resets before %s (%s)", cur.acct.ID, fmtReset(cur.weeklyReset)))
+	}
+}
+
+// isEarlierReset orders candidates for PreferEarliestReset: accounts with at
+// least rotateBelow left come first, then the earliest weekly reset (a missing
+// reset sorts last because nothing is lost by waiting), then higher score, then ID.
+func isEarlierReset(a, b scoredAccount, rotateBelow int) bool {
+	if ah, bh := a.score >= rotateBelow, b.score >= rotateBelow; ah != bh {
+		return ah
+	}
+	if !a.weeklyReset.Equal(b.weeklyReset) {
+		return resetsBefore(a.weeklyReset, b.weeklyReset)
+	}
+	if a.score != b.score {
+		return a.score > b.score
+	}
+	return a.acct.ID < b.acct.ID
+}
+
+// resetsBefore reports whether reset a comes strictly before b; a zero time means no reset (latest).
+func resetsBefore(a, b time.Time) bool {
+	switch {
+	case a.IsZero():
+		return false
+	case b.IsZero():
+		return true
+	default:
+		return a.Before(b)
+	}
+}
+
+func fmtReset(t time.Time) string {
+	if t.IsZero() {
+		return "none"
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 func weeklyRemaining(q domain.QuotaGroup) int {

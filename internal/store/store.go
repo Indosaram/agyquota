@@ -237,6 +237,9 @@ func (s *Store) LoadState() (*domain.State, error) {
 		if !has("max_consecutive_failures") || st.Policy.MaxConsecutiveFailures <= 0 {
 			st.Policy.MaxConsecutiveFailures = def.MaxConsecutiveFailures
 		}
+		if st.Policy.Prefer != domain.PreferEarliestReset {
+			st.Policy.Prefer = def.Prefer
+		}
 	}
 	return &st, nil
 }
