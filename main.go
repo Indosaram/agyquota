@@ -883,6 +883,7 @@ func cmdSetPolicy(args []string) {
 	margin := fs.Int("margin", -1, "rotation margin")
 	probeTimeout := fs.Duration("probe-timeout", 0, "probe timeout (duration >= 1s; truncated to whole seconds)")
 	maxFailures := fs.Int("max-failures", 0, "max consecutive failures")
+	prefer := fs.String("prefer", "", "account choice: score (most quota left) or earliest_reset (weekly reset soonest first)")
 	_ = fs.Parse(args)
 	visited := visitedFlags(fs)
 	fatal(validatePolicyFlags(visited, *targetGroup, *poll))
@@ -900,6 +901,9 @@ func cmdSetPolicy(args []string) {
 	}
 	if visited["max-failures"] && *maxFailures <= 0 {
 		fatal(errors.New("--max-failures must be greater than 0"))
+	}
+	if visited["prefer"] && *prefer != domain.PreferScore && *prefer != domain.PreferEarliestReset {
+		fatal(fmt.Errorf("invalid --prefer %q (want %q or %q)", *prefer, domain.PreferScore, domain.PreferEarliestReset))
 	}
 	st := store.New(*stateDir)
 	unlock, err := st.Lock()
@@ -929,6 +933,12 @@ func cmdSetPolicy(args []string) {
 	}
 	if visited["max-failures"] {
 		stt.Policy.MaxConsecutiveFailures = *maxFailures
+	}
+	if visited["prefer"] {
+		stt.Policy.Prefer = *prefer
+		if *prefer == domain.PreferScore {
+			stt.Policy.Prefer = ""
+		}
 	}
 	fatal(st.SaveState(stt))
 	b, _ := json.MarshalIndent(stt.Policy, "", "  ")

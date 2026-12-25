@@ -308,6 +308,16 @@ func TestStatePresenceBasedPolicyDefaults(t *testing.T) {
 			want: def,
 		},
 		{
+			name: "earliest_reset prefer is honored",
+			raw:  `{"policy":{"prefer":"earliest_reset"}}`,
+			want: func() domain.Policy { p := def; p.Prefer = domain.PreferEarliestReset; return p }(),
+		},
+		{
+			name: "unknown prefer falls back to default score",
+			raw:  `{"policy":{"prefer":"bogus"}}`,
+			want: def,
+		},
+		{
 			name: "explicit Claude target_group is honored",
 			raw:  `{"policy":{"target_group":"Claude and GPT models"}}`,
 			want: func() domain.Policy { p := def; p.TargetGroup = domain.GroupClaude; return p }(),

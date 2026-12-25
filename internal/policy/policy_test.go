@@ -233,6 +233,90 @@ func TestDefaultPolicy(t *testing.T) {
 	}
 }
 
+func TestDecideEarliestReset(t *testing.T) {
+	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	d26, d27, d29 := "2026-12-26T22:43:00Z", "2026-12-27T00:28:00Z", "2026-12-29T06:59:00Z"
+	state := func(current string) *domain.State {
+		st := defaultState(current, "")
+		st.Policy.Prefer = domain.PreferEarliestReset
+		return st
+	}
+	tests := []struct {
+		name       string
+		current    string
+		accounts   []*domain.Account
+		wantTarget string
+		wantRotate bool
+	}{
+		{
+			name:    "switches from a later reset to the earliest-reset account",
+			current: "ag-4",
+			accounts: []*domain.Account{
+				makeAccount("ag-4", domain.HealthOK, intPtr(55), intPtr(58), true, d29, ""),
+				makeAccount("ag-5", domain.HealthOK, intPtr(74), intPtr(75), true, d26, ""),
+				makeAccount("ag-11", domain.HealthOK, intPtr(83), intPtr(97), true, d27, ""),
+			},
+			wantTarget: "ag-5", wantRotate: true,
+		},
+		{
+			name:    "keeps current when it already resets first",
+			current: "ag-5",
+			accounts: []*domain.Account{
+				makeAccount("ag-5", domain.HealthOK, intPtr(30), intPtr(30), true, d26, ""),
+				makeAccount("ag-11", domain.HealthOK, intPtr(100), intPtr(100), true, d27, ""),
+			},
+			wantTarget: "ag-5",
+		},
+		{
+			name:    "skips exhausted and unhealthy accounts even when they reset earlier",
+			current: "ag-4",
+			accounts: []*domain.Account{
+				makeAccount("ag-4", domain.HealthOK, intPtr(55), intPtr(58), true, d29, ""),
+				makeAccount("zero", domain.HealthOK, intPtr(0), nil, true, d26, ""),
+				makeAccount("bad", domain.HealthInvalidToken, intPtr(90), intPtr(90), true, d26, ""),
+				makeAccount("ag-11", domain.HealthOK, intPtr(83), intPtr(97), true, d27, ""),
+			},
+			wantTarget: "ag-11", wantRotate: true,
+		},
+		{
+			name:    "does not switch to an earlier reset with less than rotate_below left",
+			current: "ag-4",
+			accounts: []*domain.Account{
+				makeAccount("ag-4", domain.HealthOK, intPtr(55), intPtr(58), true, d29, ""),
+				makeAccount("ag-2", domain.HealthOK, intPtr(4), intPtr(90), true, d26, ""),
+			},
+			wantTarget: "ag-4",
+		},
+		{
+			name:    "below rotate_below moves to the earliest reset with headroom even if it resets later",
+			current: "ag-5",
+			accounts: []*domain.Account{
+				makeAccount("ag-5", domain.HealthOK, intPtr(10), intPtr(10), true, d26, ""),
+				makeAccount("ag-4", domain.HealthOK, intPtr(55), intPtr(58), true, d29, ""),
+				makeAccount("ag-11", domain.HealthOK, intPtr(83), intPtr(97), true, d27, ""),
+			},
+			wantTarget: "ag-11", wantRotate: true,
+		},
+		{
+			name:    "an unused account without a reset time sorts last",
+			current: "",
+			accounts: []*domain.Account{
+				makeAccount("fresh", domain.HealthOK, intPtr(100), intPtr(100), true, "", ""),
+				makeAccount("ag-4", domain.HealthOK, intPtr(55), intPtr(58), true, d29, ""),
+			},
+			wantTarget: "ag-4", wantRotate: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := Decide(state(tc.current), tc.accounts, now)
+			if d.TargetID != tc.wantTarget || d.Rotate != tc.wantRotate || (tc.current != "" && !strings.Contains(d.Reason, "earliest reset first")) {
+				t.Fatalf("Decide() = %+v, want target=%s rotate=%v", d, tc.wantTarget, tc.wantRotate)
+			}
+		})
+	}
+}
+
 func TestDecideStickyKeep(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	accounts := []*domain.Account{
