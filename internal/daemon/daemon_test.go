@@ -497,6 +497,39 @@ func TestProbeDue(t *testing.T) {
 			want:  true,
 		},
 		{
+			name: "exhausted target still probes once non-target exhausted group has reset",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupGemini: {Weekly: intPtr(0), WeeklyReset: future3h, Enabled: true},
+				domain.GroupClaude: {Weekly: intPtr(0), WeeklyReset: past10s, Enabled: true},
+			}},
+			group: domain.GroupGemini,
+			now:   now,
+			want:  true,
+		},
+		{
+			name: "exhausted target skips while non-target reset is within buffer",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupGemini: {Weekly: intPtr(0), WeeklyReset: future3h, Enabled: true},
+				domain.GroupClaude: {Weekly: intPtr(0), WeeklyReset: now.Add(-3 * time.Second).Format(time.RFC3339), Enabled: true},
+			}},
+			group: domain.GroupGemini,
+			now:   now,
+			want:  false,
+		},
+		{
+			name: "exhausted target skips when non-target is usable, still exhausted, or has no reset",
+			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
+				domain.GroupGemini: {Weekly: intPtr(0), WeeklyReset: future3h, Enabled: true},
+				domain.GroupClaude: {Weekly: intPtr(0), WeeklyReset: future1h, Enabled: true},
+				"Usable Models":    {Weekly: intPtr(90), FiveHour: intPtr(90), Enabled: true},
+				"No Reset Models":  {Weekly: intPtr(0), Enabled: true},
+				"Disabled Models":  {Weekly: intPtr(0), WeeklyReset: past10s, Enabled: false},
+			}},
+			group: domain.GroupGemini,
+			now:   now,
+			want:  false,
+		},
+		{
 			name: "missing target group probes",
 			acct: &domain.Account{Quota: map[string]domain.QuotaGroup{
 				domain.GroupGemini: {Weekly: intPtr(0), WeeklyReset: future3h, FiveHour: intPtr(0), FiveHourReset: future3h, Enabled: true},

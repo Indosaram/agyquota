@@ -1,10 +1,11 @@
-// Package httpapi serves the exported agy OAuth token over HTTP/HTTPS with Bearer key auth.
+// Package httpapi serves the exported agy OAuth token and a redacted pool quota view over HTTP/HTTPS with Bearer key auth.
 package httpapi
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,13 +16,16 @@ import (
 	"agyquota/internal/auth"
 	"agyquota/internal/domain"
 	"agyquota/internal/export"
+	"agyquota/internal/pool"
+	"agyquota/internal/store"
 )
 
-// Server serves /healthz and authenticated /v1/token endpoints.
+// Server serves /healthz and the authenticated /v1/token and /v1/pool endpoints.
 type Server struct {
 	Addr       string
 	ExportPath string
 	KeysPath   string
+	Store      *store.Store
 	TLSCert    string
 	TLSKey     string
 	Logf       func(format string, args ...any)
@@ -38,6 +42,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/v1/token", s.handleToken)
+	mux.HandleFunc("/v1/pool", s.handlePool)
 	return mux
 }
 
@@ -76,11 +81,12 @@ func etagMatches(ifNoneMatch, etag string) bool {
 	return false
 }
 
-func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
+// authorizeGet enforces GET plus a valid Bearer key and writes the error response when it fails.
+func (s *Server) authorizeGet(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
 
@@ -88,12 +94,46 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.logf("httpapi: load auth keys failed: %v", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
+		return false
 	}
-	tokenKey := bearerToken(r)
-	if _, ok := auth.Verify(keys, tokenKey); !ok {
+	if _, ok := auth.Verify(keys, bearerToken(r)); !ok {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="agyquota"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+// handlePool returns every account's remaining quota and reset times without tokens or full emails.
+func (s *Server) handlePool(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeGet(w, r) {
+		return
+	}
+	stt, err := s.Store.LoadState()
+	if err != nil {
+		s.logf("httpapi: load state failed: %v", err)
+		http.Error(w, "failed to read state", http.StatusInternalServerError)
+		return
+	}
+	accounts, err := s.Store.ListAccounts()
+	if err != nil {
+		s.logf("httpapi: list accounts failed: %v", err)
+		http.Error(w, "failed to read accounts", http.StatusInternalServerError)
+		return
+	}
+	body, err := json.Marshal(pool.Build(stt, accounts, time.Now()))
+	if err != nil {
+		s.logf("httpapi: encode pool failed: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(append(body, '\n'))
+}
+
+func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
+	if !s.authorizeGet(w, r) {
 		return
 	}
 

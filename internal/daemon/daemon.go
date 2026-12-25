@@ -69,23 +69,9 @@ func parseTime(s string) time.Time {
 
 const resetProbeBuffer = 5 * time.Second
 
-// probeDue reports whether an account should be probed now for targetGroup.
-// Only the target group is inspected. If the account is nil, the group is
-// missing or disabled, it has no zero limits, or any zero limit has a missing or
-// unparseable reset timestamp, the account is due immediately. When all zero
-// limits have valid reset timestamps, the account stays unusable until every
-// zero limit resets, so probing is skipped until max(reset)+5s (no early probe
-// when an earlier limit resets before a later one); once max(reset)+5s is
-// reached, probing is due. In a mixed past/future pair the future limit still
-// governs; a missing reset next to a future reset forces an immediate probe.
-func probeDue(a *domain.Account, targetGroup string, now time.Time) bool {
-	if a == nil {
-		return true
-	}
-	q, ok := a.Quota[targetGroup]
-	if !ok || !q.Enabled {
-		return true
-	}
+// exhaustedUntil returns max(reset)+5s over the zero limits of q. ok is false
+// when q has no zero limit or a zero limit has a missing or unparseable reset.
+func exhaustedUntil(q domain.QuotaGroup) (until time.Time, ok bool) {
 	var resets []string
 	if q.Weekly != nil && *q.Weekly == 0 {
 		resets = append(resets, q.WeeklyReset)
@@ -94,19 +80,51 @@ func probeDue(a *domain.Account, targetGroup string, now time.Time) bool {
 		resets = append(resets, q.FiveHourReset)
 	}
 	if len(resets) == 0 {
-		return true
+		return time.Time{}, false
 	}
 	var maxReset time.Time
 	for _, raw := range resets {
 		t := parseTime(raw)
 		if t.IsZero() {
-			return true
+			return time.Time{}, false
 		}
 		if maxReset.IsZero() || t.After(maxReset) {
 			maxReset = t
 		}
 	}
-	return !maxReset.Add(resetProbeBuffer).After(now)
+	return maxReset.Add(resetProbeBuffer), true
+}
+
+// probeDue reports whether an account should be probed now for targetGroup.
+// If the account is nil, the target group is missing or disabled, it has no
+// zero limits, or any zero limit has a missing or unparseable reset timestamp,
+// the account is due immediately. When all zero limits of the target group have
+// valid reset timestamps, the account stays unusable until every one resets, so
+// probing is skipped until max(reset)+5s (no early probe when an earlier limit
+// resets before a later one). While skipped, the account is still due as soon
+// as another enabled group's zero limits have all passed max(reset)+5s, so that
+// group's stored quota does not stay at 0% until the target group resets.
+func probeDue(a *domain.Account, targetGroup string, now time.Time) bool {
+	if a == nil {
+		return true
+	}
+	q, ok := a.Quota[targetGroup]
+	if !ok || !q.Enabled {
+		return true
+	}
+	until, ok := exhaustedUntil(q)
+	if !ok || !until.After(now) {
+		return true
+	}
+	for group, other := range a.Quota {
+		if group == targetGroup || !other.Enabled {
+			continue
+		}
+		if otherUntil, ok := exhaustedUntil(other); ok && !otherUntil.After(now) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Daemon) audit(v any) {
